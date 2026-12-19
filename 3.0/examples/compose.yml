@@ -1,66 +1,69 @@
 services:
   example-db:
-    hostname: example-db-host
-    container_name: example-db
-    image: nethost/mariadb:10.11
-    ports:
-      - 3306:3306
+    image: mariadb:11
+    restart: always
     volumes:
       - ./db:/var/lib/mysql
     environment:
-      - ROOT_PASS=examplerootpassword
-      - DB_NAME=example
-      - DB_USER=example
-      - DB_PASS=examplepassword
-    restart: always
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/db_password
+      MARIADB_DATABASE: example
+    secrets:
+      - db_password
     networks:
       - example-db-network
 
   example-db-backup:
-    container_name: example-db-backup
     image: nethost/backup:3.0
-    volumes:
-      - ./backups:/backup
-      #- ./post-script.sh:/assets/custom-scripts/post-script.sh
-    environment:
-      - TIMEZONE=America/Vancouver
-      - CONTAINER_NAME=example-db-backup
-      - CONTAINER_ENABLE_MONITORING=FALSE
-      # - DEBUG_MODE=TRUE
-
-      - BACKUP_JOB_CONCURRENCY=1 # Only run one job at a time
-      - DEFAULT_CHECKSUM=NONE # Don't create checksums
-      - DEFAULT_COMPRESSION=ZSTD # Compress all with ZSTD
-      - DEFAULT_BACKUP_INTERVAL=1440 # Backup every 1440 minutes
-      - DEFAULT_BACKUP_BEGIN=0000 # Start backing up at midnight
-      - DEFAULT_CLEANUP_TIME=8640 # Cleanup backups after a week
-
-      - DB01_TYPE=mariadb
-      - DB01_HOST=example-db-host
-      - DB01_NAME=example
-      - DB01_USER=example
-      - DB01_PASS=examplepassword
-      - DB01_BACKUP_INTERVAL=30 # (override) Backup every 30 minutes
-      - DB01_BACKUP_BEGIN=+1 # (override) Backup starts immediately
-      - DB01_CLEANUP_TIME=180 # (override) Cleanup backups they are older than 180 minutes
-      - DB01_CHECKSUM=SHA1 # (override) Create a SHA1 checksum
-      - DB01_COMPRESSION=GZ # (override) Compress with GZIP
-
-      #- DB02_TYPE=postgres
-      #- DB02_HOST=example-postgres-host
-      #- DB02_NAME=example
-      #- DB02_USER=example
-      #- DB02_PASS=examplepassword
-      #- DB02_BACKUP_INTERVAL=60         # (override) Backup every 60 minutes
-      #- DB02_BACKUP_BEGIN=+10           # (override) Backup starts in ten minutes
-      #- DB02_CLEANUP_TIME=240         # (override) Cleanup backups they are older than 240 minutes
-      #- DB02_CHECKSUM=MD5             # (override) Create a SHA1 checksum
-      #- DB02_COMPRESSION=BZ           # (override) Compress with BZIP
-
     restart: always
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+    volumes:
+      - backups:/backup
+      # - ./backup-public-key.asc:/keys/backup.asc:ro
+    environment:
+      TZ: Asia/Shanghai
+
+      DEFAULT_COMPRESSION: ZSTD
+      DEFAULT_BACKUP_INTERVAL: 1440 # every day
+      DEFAULT_BACKUP_BEGIN: "0300" # at 03:00
+      DEFAULT_CLEANUP_TIME: 10080 # keep one week
+
+      DB01_TYPE: mariadb
+      DB01_HOST: example-db
+      DB01_NAME: example
+      DB01_USER: root
+      DB01_PASS_FILE: /run/secrets/db_password
+      # DB01_ENCRYPT: "TRUE"
+      # DB01_ENCRYPT_PUBLIC_KEY: /keys/backup.asc
+
+      # DB02_TYPE: pgsql
+      # DB02_HOST: example-postgres
+      # DB02_NAME: ALL
+      # DB02_USER: postgres
+      # DB02_PASS_FILE: /run/secrets/postgres_password
+      # DB02_BACKUP_BEGIN: "+10" # first run ten minutes after start
+      # DB02_BACKUP_INTERVAL: 60 # then every hour
+      # DB02_BACKUP_LOCATION: S3
+      # DB02_S3_BUCKET: example-backups
+      # DB02_S3_REGION: us-east-1
+      # DB02_S3_KEY_ID_FILE: /run/secrets/s3_key_id
+      # DB02_S3_KEY_SECRET_FILE: /run/secrets/s3_key_secret
+    secrets:
+      - db_password
     networks:
       - example-db-network
 
+secrets:
+  db_password:
+    file: ./db_password.txt
+
+volumes:
+  backups:
+
 networks:
   example-db-network:
-    name: example-db-network

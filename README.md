@@ -1,786 +1,305 @@
 # docker-backup
 
-## About
+A small container image that backs up databases on a schedule.
 
-This will build a container for backing up multiple types of DB Servers
+- Backs up MySQL, MariaDB, PostgreSQL, MongoDB and Redis servers, and SQLite files.
+- Stores backups in a local directory or an S3 compatible bucket.
+- Runs several backup jobs from one container, one after another.
+- Compresses with zstd, gzip, xz or bzip2, and writes a checksum file.
+- Encrypts with a GPG passphrase or a GPG public key.
+- Removes backups older than a set age.
+- Runs as one process under a non-root user. It needs no capabilities and no writable root filesystem.
 
-Backs up CouchDB, InfluxDB, MySQL/MariaDB, Microsoft SQL, MongoDB, Postgres, Redis servers.
+A backup is stored only when every step succeeded. If a dump, the compression,
+the encryption or the upload fails, nothing is stored, the job is reported as
+failed, and old backups are left alone.
 
-- dump to local filesystem or backup to S3 Compatible services, and Azure.
-- multiple backup job support
-  - selectable when to start the first dump, whether time of day or relative to container start time
-  - selectable interval
-  - selectable omit scheduling during periods of time
-  - selectable database user and password
-  - selectable cleanup and archive capabilities
-  - selectable database name support - all databases, single, or multiple databases
-  - backup all to separate files or one singular file
-- checksum support choose to have an MD5 or SHA1 hash generated after backup for verification
-- compression support (none, gz, bz, xz, zstd)
-- encryption support (passphrase and public key)
-- notify upon job failure to email, matrix, mattermost, rocketchat, custom script
-- zabbix metrics support
-- hooks to execute pre and post backup job for customization purposes
-- companion script to aid in restores
+## Build
 
-## Table of Contents
+The image is based on `nethost/debian:13-slim`.
 
-- [About](#about)
-- [Maintainer](#maintainer)
-- [Table of Contents](#table-of-contents)
-- [Prerequisites and Assumptions](#prerequisites-and-assumptions)
-- [Installation](#installation)
-  - [Build from Source](#build-from-source)
-  - [Prebuilt Images](#prebuilt-images)
-    - [Multi Architecture](#multi-architecture)
-- [Configuration](#configuration)
-  - [Quick Start](#quick-start)
-  - [Persistent Storage](#persistent-storage)
-  - [Environment Variables](#environment-variables)
-    - [Base Images used](#base-images-used)
-    - [Container Options](#container-options)
-    - [Job Defaults](#job-defaults)
-      - [Compression Options](#compression-options)
-      - [Encryption Options](#encryption-options)
-      - [Scheduling Options](#scheduling-options)
-      - [Default Database Options](#default-database-options)
-        - [CouchDB](#couchdb)
-        - [InfluxDB](#influxdb)
-        - [MariaDB/MySQL](#mariadbmysql)
-        - [Microsoft SQL](#microsoft-sql)
-        - [MongoDB](#mongodb)
-        - [Postgresql](#postgresql)
-        - [Redis](#redis)
-      - [Default Storage Options](#default-storage-options)
-        - [Filesystem](#filesystem)
-        - [S3](#s3)
-        - [Azure](#azure)
-      - [Hooks](#hooks)
-        - [Path Options](#path-options)
-        - [Pre Backup](#pre-backup)
-        - [Post backup](#post-backup)
-    - [Job Backup Options](#job-backup-options)
-      - [Compression Options](#compression-options-1)
-      - [Encryption Options](#encryption-options-1)
-      - [Scheduling Options](#scheduling-options-1)
-      - [Specific Database Options](#specific-database-options)
-        - [CouchDB](#couchdb-1)
-        - [InfluxDB](#influxdb-1)
-        - [MariaDB/MySQL](#mariadbmysql-1)
-        - [Microsoft SQL](#microsoft-sql-1)
-        - [MongoDB](#mongodb-1)
-        - [Postgresql](#postgresql-1)
-        - [Redis](#redis-1)
-        - [SQLite](#sqlite)
-      - [Specific Storage Options](#specific-storage-options)
-        - [Filesystem](#filesystem-1)
-        - [S3](#s3-1)
-        - [Azure](#azure-1)
-      - [Hooks](#hooks-1)
-        - [Path Options](#path-options-1)
-        - [Pre Backup](#pre-backup-1)
-        - [Post backup](#post-backup-1)
-    - [Notifications](#notifications)
-      - [Custom Notifications](#custom-notifications)
-      - [Email Notifications](#email-notifications)
-      - [Matrix Notifications](#matrix-notifications)
-      - [Mattermost Notifications](#mattermost-notifications)
-      - [Rocketchat Notifications](#rocketchat-notifications)
-- [Maintenance](#maintenance)
-  - [Shell Access](#shell-access)
-  - [Manual Backups](#manual-backups)
-  - [Restoring Databases](#restoring-databases)
-- [Support](#support)
-  - [Usage](#usage)
-  - [Bugfixes](#bugfixes)
-  - [Feature Requests](#feature-requests)
-  - [Updates](#updates)
-- [License](#license)
+```bash
+cd 3.0
+```
 
-## Prerequisites and Assumptions
+```bash
+docker build -t nethost/backup:3.0 .
+```
 
-- You must have a working connection to one of the supported DB Servers and appropriate credentials
+`build.sh` builds and pushes the image for `linux/amd64` and `linux/arm64`.
 
-## Installation
+| Build argument            | Description                                    | Default                  |
+| ------------------------- | ---------------------------------------------- | ------------------------ |
+| `BASE_IMAGE`              | Base image. It must provide `apt-get` and `tini` | `nethost/debian:13-slim` |
+| `POSTGRES_CLIENT_VERSION` | Major version of `pg_dump` to install          | `19`                     |
+| `MONGO_TOOLS_VERSION`     | Version of the MongoDB database tools          | `100.20.1`               |
 
-### Build from Source
+When you change `MONGO_TOOLS_VERSION`, also change `MONGO_TOOLS_SHA256_AMD64`
+and `MONGO_TOOLS_SHA256_ARM64` to the checksums of the new archives.
 
-Clone this repository and build the image with `docker build <arguments> (imagename) .`
+A `pg_dump` can dump servers of its own major version and older. Raise
+`POSTGRES_CLIENT_VERSION` before you upgrade a server past it.
 
-### Prebuilt Images
+## Quick start
 
-Builds of the image are available on [Docker Hub](https://hub.docker.com/r/nethost/backup)
+```yaml
+services:
+  backup:
+    image: nethost/backup:3.0
+    restart: always
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - backups:/backup
+    environment:
+      TZ: Asia/Shanghai
+      DB01_TYPE: mariadb
+      DB01_HOST: db
+      DB01_NAME: app
+      DB01_USER: backup
+      DB01_PASS_FILE: /run/secrets/db_password
+      DB01_BACKUP_BEGIN: "0300"
+      DB01_CLEANUP_TIME: 10080
+    secrets:
+      - db_password
+```
+
+See [3.0/examples/compose.yml](3.0/examples/compose.yml) for a complete file.
+
+### Storage and permissions
+
+The container runs as user `10000:10000`. The backup directory, `/backup` by
+default, must be writable by that user. A named volume works without any setup.
+For a host directory, change its owner first:
+
+```bash
+sudo chown 10000:10000 /srv/backups
+```
+
+Working files are written to `/tmp/backup`. Mount `/tmp` as a `tmpfs`, or as a
+volume when the dumps are larger than the memory you can spare. It needs room
+for one compressed dump at a time.
+
+## Commands
+
+| Command          | Description                                              |
+| ---------------- | -------------------------------------------------------- |
+| `backup`         | Runs the schedule until the container stops. The default |
+| `backup now`     | Runs every job once and exits                            |
+| `backup now 02`  | Runs job `02` once and exits                             |
+| `backup health`  | Exits with status 1 when the last run of any job failed  |
+
+`backup now` exits with a non-zero status when a job fails, so it also works
+under an external scheduler such as cron or a Kubernetes `CronJob`:
+
+```bash
+docker run --rm --env-file backup.env -v backups:/backup nethost/backup:3.0 now
+```
+
+To run a job at once in a running container:
+
+```bash
+docker exec backup backup now 01
+```
+
+The image defines a Docker health check that runs `backup health`.
 
 ## Configuration
 
-### Quick Start
+Each job is a group of variables that share a number: `DB01_TYPE`, `DB01_HOST`,
+`DB02_TYPE` and so on. A job exists when its `DBnn_TYPE` is set.
 
-- The quickest way to get started is using [docker-compose](https://docs.docker.com/compose/). See the examples folder for a series of example compose.yml that can be modified for development or production use.
+A value is looked up as `DBnn_<NAME>`, then as `DEFAULT_<NAME>`, then the
+default below is used. So `DEFAULT_COMPRESSION=GZ` applies to every job that
+does not set `DBnn_COMPRESSION`.
 
-- Set various [environment variables](#environment-variables) to understand the capabilities of this image.
-- Map [persistent storage](#data-volumes) for access to configuration and data files for backup.
+Every variable also has a `_FILE` form that holds the path of a file with the
+value, such as `DB01_PASS_FILE=/run/secrets/db_password`. Use it for secrets.
 
-### Persistent Storage
+The configuration of every job is checked when the container starts. An invalid
+value stops the container with exit status 64 before any backup runs.
 
-The following directories are used for configuration and can be mapped for persistent storage.
-| Directory | Description |
-| ---------------------- | ----------------------------------------------------------------------------------- |
-| `/backup` | Backups |
-| `/assets/scripts/pre` | _Optional_ Put custom scripts in this directory to execute before backup operations |
-| `/assets/scripts/post` | _Optional_ Put custom scripts in this directory to execute after backup operations |
-| `/logs` | _Optional_ Logfiles for backup jobs |
+### Database
 
-### Environment Variables
+| Variable            | Description                                                                 | Default            |
+| ------------------- | --------------------------------------------------------------------------- | ------------------ |
+| `DBnn_TYPE`         | `mysql`, `mariadb`, `pgsql`, `mongo`, `redis` or `sqlite3`                    |                    |
+| `DBnn_HOST`         | Server host name. For `sqlite3`, the path of the database file              |                    |
+| `DBnn_PORT`         | Server port                                                                 | The type's default |
+| `DBnn_NAME`         | Database name, a comma separated list, or `ALL`                             |                    |
+| `DBnn_NAME_EXCLUDE` | Comma separated databases to skip when `DBnn_NAME` is `ALL`                 |                    |
+| `DBnn_USER`         | User name                                                                   |                    |
+| `DBnn_PASS`         | Password                                                                    |                    |
+| `DBnn_AUTH`         | MongoDB: authentication database. PostgreSQL: database to connect to when listing databases | `postgres` for PostgreSQL |
+| `DBnn_EXTRA_OPTS`   | Extra arguments for the dump command, separated by spaces                   |                    |
 
-#### Base Images used
+Passwords are handed to the database clients through files that only the
+backup user can read, or through the client's own environment variable. They
+never appear in a process argument list.
 
-This image relies on an Alpine Linux base image that relies on an [init system](https://github.com/just-containers/s6-overlay) for added capabilities. Outgoing SMTP capabilities are handled via `msmtp`. Individual container performance monitoring is performed by [zabbix-agent](https://zabbix.org). Additional tools include: `bash`,`curl`,`less`,`logrotate`, `nano`.
+#### MySQL and MariaDB
 
-#### Container Options
+Both types are dumped with `mariadb-dump`. For type `mysql`, the MariaDB-only
+first line of the dump is removed so that the `mysql` client can load it.
 
-| Parameter                | Description                                                                                                                      | Default         |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------- | --------------- |
-| `MODE`                   | `AUTO` mode to use internal scheduling routines or `MANUAL` to simply use this as manual backups only executed by your own means | `AUTO`          |
-| `USER_DBBACKUP`          | The uid that the image should read and write files as (username is `dbbackup`)                                                   | `10000`         |
-| `GROUP_DBBACKUP`         | The gid that the image should read and write files as (groupname is `dbbackup`)                                                  | `10000`         |
-| `LOG_PATH`               | Path to log files                                                                                                                | `/logs`         |
-| `TEMP_PATH`              | Perform Backups and Compression in this temporary directory                                                                      | `/tmp/backups/` |
-| `MANUAL_RUN_FOREVER`     | `TRUE` or `FALSE` if you wish to try to make the container exit after the backup                                                 | `TRUE`          |
-| `DEBUG_MODE`             | If set to `true`, print copious shell script messages to the container log. Otherwise only basic messages are printed.           | `FALSE`         |
-| `BACKUP_JOB_CONCURRENCY` | How many backup jobs to run concurrently                                                                                         | `1`             |
+`ALL` skips `information_schema`, `performance_schema` and `sys`.
 
-#### Job Defaults
+| Variable                        | Description                                                    | Default |
+| ------------------------------- | -------------------------------------------------------------- | ------- |
+| `DBnn_SPLIT_DB`                 | `TRUE` writes one file per database, `FALSE` one file for all  | `TRUE`  |
+| `DBnn_MYSQL_SINGLE_TRANSACTION` | Dump inside one transaction                                    | `TRUE`  |
+| `DBnn_MYSQL_STORED_PROCEDURES`  | Include stored procedures and functions                        | `TRUE`  |
+| `DBnn_MYSQL_EVENTS`             | Include events                                                 | `TRUE`  |
+| `DBnn_MYSQL_MAX_ALLOWED_PACKET` | Maximum packet size                                            | `512M`  |
+| `DBnn_MYSQL_ENABLE_TLS`         | Connect with TLS 1.2 or newer                                  | `FALSE` |
+| `DBnn_MYSQL_TLS_VERIFY`         | Verify the server certificate when TLS is on                   | `TRUE`  |
+| `DBnn_MYSQL_TLS_CA_FILE`        | CA certificate file used to verify the server                  |         |
 
-If these are set and no other defaults or variables are set explicitly, they will be added to any of the backup jobs.
+Turn `DBnn_MYSQL_ENABLE_TLS` on whenever the database is reached over a network
+you do not control.
 
-| Variable                          | Description                                                                           | Default      |
-| --------------------------------- | ------------------------------------------------------------------------------------- | ------------ |
-| `DEFAULT_BACKUP_LOCATION`         | Backup to `FILESYSTEM`, `blobxfer` or `S3` compatible services like S3, Minio, Wasabi | `FILESYSTEM` |
-| `DEFAULT_CHECKSUM`                | Either `MD5` or `SHA1` or `NONE`                                                      | `MD5`        |
-| `DEFAULT_LOG_LEVEL`               | Log output on screen and in files `INFO` `NOTICE` `ERROR` `WARN` `DEBUG`              | `notice`     |
-| `DEFAULT_RESOURCE_OPTIMIZED`      | Perform operations at a lower priority to the CPU and IO scheduler                    | `FALSE`      |
-| `DEFAULT_SKIP_AVAILABILITY_CHECK` | Before backing up - skip connectivity check                                           | `FALSE`      |
+#### PostgreSQL
 
-##### Compression Options
+Each database is dumped to its own file with `pg_dump`.
 
-| Variable                               | Description                                                                                    | Default        |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------- | -------------- |
-| `DEFAULT_COMPRESSION`                  | Use either Gzip `GZ`, Bzip2 `BZ`, XZip `XZ`, ZSTD `ZSTD` or none `NONE`                        | `ZSTD`         |
-| `DEFAULT_COMPRESSION_LEVEL`            | Numerical value of what level of compression to use, most allow `1` to `9`                     | `3`            |
-|                                        | except for `ZSTD` which allows for `1` to `19`                                                 |                |
-| `DEFAULT_GZ_RSYNCABLE`                 | Use `--rsyncable` (gzip only) for faster rsync transfers and incremental backup deduplication. | `FALSE`        |
-| `DEFAULT_ENABLE_PARALLEL_COMPRESSION`  | Use multiple cores when compressing backups `TRUE` or `FALSE`                                  | `TRUE`         |
-| `DEFAULT_PARALLEL_COMPRESSION_THREADS` | Maximum amount of threads to use when compressing - Integer value e.g. `8`                     | `autodetected` |
+| Variable                    | Description                                         | Default |
+| --------------------------- | --------------------------------------------------- | ------- |
+| `DBnn_BACKUP_PGSQL_GLOBALS` | Also dump roles and tablespaces with `pg_dumpall -g` | `FALSE` |
 
-##### Encryption Options
+#### MongoDB
 
-Encryption occurs after compression and the encrypted filename will have a `.gpg` suffix
+The dump is one `mongodump` archive. Without `DBnn_NAME`, or with `ALL`, every
+database is included.
 
-| Variable                      | Description                                  | Default | `_FILE` |
-| ----------------------------- | -------------------------------------------- | ------- | ------- |
-| `DEFAULT_ENCRYPT`             | Encrypt file after backing up with GPG       | `FALSE` |         |
-| `DEFAULT_ENCRYPT_PASSPHRASE`  | Passphrase to encrypt file with GPG          |         | x       |
-| _or_                          |                                              |         |         |
-| `DEFAULT_ENCRYPT_PUBLIC_KEY`  | Path of public key to encrypt file with GPG  |         | x       |
-| `DEFAULT_ENCRYPT_PRIVATE_KEY` | Path of private key to encrypt file with GPG |         | x       |
+| Variable                | Description                                                                  | Default |
+| ----------------------- | ---------------------------------------------------------------------------- | ------- |
+| `DBnn_MONGO_CUSTOM_URI` | A full connection URI. It replaces host, port, user, password and auth database |         |
 
-##### Scheduling Options
+#### Redis
 
-| Variable                        | Description                                                                                                                                    | Default |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `DEFAULT_BACKUP_INTERVAL`       | How often to do a backup, in minutes after the first backup. Defaults to 1440 minutes, or once per day.                                        | `1440`  |
-| `DEFAULT_BACKUP_BEGIN`          | What time to do the initial backup. Defaults to immediate. (`+1`)                                                                              | `+0`    |
-|                                 | Must be in one of four formats:                                                                                                                |         |
-|                                 | Absolute HHMM, e.g. `2330` or `0415`                                                                                                           |         |
-|                                 | Relative +MM, i.e. how many minutes after starting the container, e.g. `+0` (immediate), `+10` (in 10 minutes), or `+90` in an hour and a half |         |
-|                                 | Full datestamp e.g. `2023-12-21 23:30:00`                                                                                                      |         |
-|                                 | Cron expression e.g. `30 23 * * *` [Understand the format](https://en.wikipedia.org/wiki/Cron) - _BACKUP_INTERVAL is ignored_                  |         |
-| `DEFAULT_CLEANUP_TIME`          | Value in minutes to delete old backups (only fired when backup interval executes)                                                              | `FALSE` |
-|                                 | 1440 would delete anything above 1 day old. You don't need to set this variable if you want to hold onto everything.                           |         |
-| `DEFAULT_ARCHIVE_TIME`          | Value in minutes to move all files files older than (x) from                                                                                   |         |
-| `DEFAULT_BACKUP_BLACKOUT_BEGIN` | Use `HHMM` notation to start a blackout period where no backups occur eg `0420`                                                                |         |
-| `DEFAULT_BACKUP_BLACKOUT_END`   | Use `HHMM` notation to set the end period where no backups occur eg `0430`                                                                     |         |
+The dump is an RDB file fetched with `redis-cli --rdb`. `DBnn_USER` is optional
+and selects an ACL user.
 
-> You may need to wrap your `DEFAULT_BACKUP_BEGIN` value in quotes for it to properly parse. There have been reports of backups that start with a `0` get converted into a different format which will not allow the timer to start at the correct time.
+#### SQLite
 
-##### Default Database Options
+`DBnn_HOST` is the path of the database file inside the container. Mount it
+read-only where user `10000` can read it. The copy is made with SQLite's online
+backup, so the database may be in use.
 
-###### CouchDB
+### Schedule
 
-| Variable       | Description  | Default | `_FILE` |
-| -------------- | ------------ | ------- | ------- |
-| `DEFAULT_PORT` | CouchDB Port | `5984`  | x       |
+| Variable               | Description                                                                 | Default |
+| ---------------------- | --------------------------------------------------------------------------- | ------- |
+| `DBnn_BACKUP_BEGIN`    | First run: `+10` for ten minutes after start, or `0300` for 03:00 local time | `+0`    |
+| `DBnn_BACKUP_INTERVAL` | Minutes between runs                                                        | `1440`  |
+| `TZ`                   | Time zone, such as `Asia/Shanghai`                                          | UTC     |
 
-###### InfluxDB
+Jobs run one at a time. A job that is due while another runs starts when that
+one ends. Runs keep to the clock: a job with `BACKUP_BEGIN=0300` and an interval
+of 1440 runs at 03:00 every day, however long each backup takes.
 
-| Variable                 | Description                                                                                             | Default | `_FILE` |
-| ------------------------ | ------------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DEFAULT_PORT`           | InfluxDB Port                                                                                           |         | x       |
-|                          | Version 1.x                                                                                             | `8088`  |         |
-|                          | Version 2.x                                                                                             | `8086`  |         |
-| `DEFAULT_INFLUX_VERSION` | What Version of Influx are you backing up from `1`.x or `2` series - amd64 and aarch/armv8 only for `2` | `2`     |         |
+### Compression and checksum
 
-###### MariaDB/MySQL
+| Variable                 | Description                           | Default  |
+| ------------------------ | ------------------------------------- | -------- |
+| `DBnn_COMPRESSION`       | `ZSTD`, `GZ`, `XZ`, `BZ` or `NONE`    | `ZSTD`   |
+| `DBnn_COMPRESSION_LEVEL` | Compression level                     | `3`      |
+| `DBnn_CHECKSUM`          | `SHA256`, `SHA1`, `MD5` or `NONE`     | `SHA256` |
 
-| Variable                           | Description                                                                                               | Default                   | `_FILE` |
-| ---------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------- | ------- |
-| `DEFAULT_PORT`                     | MySQL / MariaDB Port                                                                                      | `3306`                    | x       |
-| `DEFAULT_EXTRA_BACKUP_OPTS`        | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |                           |         |
-| `DEFAULT_EXTRA_ENUMERATION_OPTS`   | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command`       |                           |         |
-| `DEFAULT_EXTRA_OPTS`               | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |                           |         |
-| `DEFAULT_MYSQL_CLIENT`             | Choose between `mariadb` or `mysql` client to perform dump operations for compatibility purposes          | `mariadb`                 |         |
-| `DEFAULT_MYSQL_EVENTS`             | Backup Events                                                                                             | `TRUE`                    |         |
-| `DEFAULT_MYSQL_MAX_ALLOWED_PACKET` | Max allowed packet                                                                                        | `512M`                    |         |
-| `DEFAULT_MYSQL_SINGLE_TRANSACTION` | Backup in a single transaction                                                                            | `TRUE`                    |         |
-| `DEFAULT_MYSQL_STORED_PROCEDURES`  | Backup stored procedures                                                                                  | `TRUE`                    |         |
-| `DEFAULT_MYSQL_ENABLE_TLS`         | Enable TLS functionality                                                                                  | `FALSE`                   |         |
-| `DEFAULT_MYSQL_TLS_VERIFY`         | (optional) If using TLS (by means of MYSQL*TLS*\* variables) verify remote host                           | `FALSE`                   |         |
-| `DEFAULT_MYSQL_TLS_VERSION`        | What TLS `v1.1` `v1.2` `v1.3` version to utilize                                                          | `TLSv1.1,TLSv1.2,TLSv1.3` |         |
-| `DEFAULT_MYSQL_TLS_CA_FILE`        | Filename to load custom CA certificate for connecting via TLS                                             | `/etc/ssl/cert.pem`       | x       |
-| `DEFAULT_MYSQL_TLS_CERT_FILE`      | Filename to load client certificate for connecting via TLS                                                |                           | x       |
-| `DEFAULT_MYSQL_TLS_KEY_FILE`       | Filename to load client key for connecting via TLS                                                        |                           | x       |
+Each compressed file is test-read before it is stored. The checksum is stored
+next to the backup as `<file>.sha256`.
 
-###### Microsoft SQL
+### Encryption
 
-| Variable             | Description                             | Default    | `_FILE` |
-| -------------------- | --------------------------------------- | ---------- | ------- |
-| `DEFAULT_PORT`       | Microsoft SQL Port                      | `1433`     | x       |
-| `DEFAULT_MSSQL_MODE` | Backup `DATABASE` or `TRANSACTION` logs | `DATABASE` |
+| Variable                  | Description                                    | Default |
+| ------------------------- | ---------------------------------------------- | ------- |
+| `DBnn_ENCRYPT`            | Encrypt each backup with GPG                   | `FALSE` |
+| `DBnn_ENCRYPT_PASSPHRASE` | Passphrase for symmetric AES-256 encryption    |         |
+| `DBnn_ENCRYPT_PUBLIC_KEY` | Path of an ASCII-armored or binary public key file |         |
 
-###### MongoDB
+Set the passphrase or the public key, not both. A key that is set while
+`DBnn_ENCRYPT` is off is rejected at start, as is any switch whose value is not
+`TRUE` or `FALSE`. Prefer the public key: the
+container then holds nothing that can decrypt a backup, and the private key
+stays wherever you keep it.
 
-| Variable           | Description                                                                                                                          | Default | `_FILE` |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------ | ------- | ------- |
-| `DEFAULT_AUTH`     | (Optional) Authentication Database                                                                                                   |         | x       |
-| `DEFAULT_PORT`     | MongoDB Port                                                                                                                         | `27017` | x       |
-| `MONGO_CUSTOM_URI` | If you wish to override the MongoDB Connection string enter it here e.g. `mongodb+srv://username:password@cluster.id.mongodb.net`    |         | x       |
-|                    | This environment variable will be parsed and populate the `DB_NAME` and `DB_HOST` variables to properly build your backup filenames. |         |         |
-|                    | You can override them by making your own entries                                                                                     |         |         |
+### Storage
 
-###### Postgresql
+| Variable               | Description                    | Default      |
+| ---------------------- | ------------------------------ | ------------ |
+| `DBnn_BACKUP_LOCATION` | `FILESYSTEM` or `S3`           | `FILESYSTEM` |
+| `DBnn_FILESYSTEM_PATH` | Directory for `FILESYSTEM`     | `/backup`    |
+| `DBnn_CLEANUP_TIME`    | Remove this job's backups older than this many minutes. Unset keeps everything |  |
 
-| Variable                         | Description                                                                                               | Default | `_FILE` |
-| -------------------------------- | --------------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DEFAULT_AUTH`                   | (Optional) Authentication Database                                                                        |         | x       |
-| `DEFAULT_BACKUP_GLOBALS`         | Backup Globals as part of backup procedure                                                                |         |         |
-| `DEFAULT_EXTRA_BACKUP_OPTS`      | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |         |         |
-| `DEFAULT_EXTRA_ENUMERATION_OPTS` | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command`       |         |         |
-| `DEFAULT_EXTRA_OPTS`             | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |         |         |
-| `DEFAULT_PORT`                   | PostgreSQL Port                                                                                           | `5432`  | x       |
+Cleanup runs only after a run in which every backup of the job succeeded, and a
+job removes only its own files. A cleanup that fails marks the job as failed.
 
-###### Redis
+Files are named `db<nn>_<type>_<database>_<host>_<YYYYMMDD-HHMMSS>.<extension>`.
 
-| Variable                         | Description                                                                                         | Default | `_FILE` |
-| -------------------------------- | --------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DEFAULT_PORT`                   | Default Redis Port                                                                                  | `6379`  | x       |
-| `DEFAULT_EXTRA_ENUMERATION_OPTS` | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command` |         |         |
+#### S3
 
-##### Default Storage Options
+| Variable                   | Description                                                  | Default |
+| -------------------------- | ------------------------------------------------------------ | ------- |
+| `DBnn_S3_BUCKET`           | Bucket name                                                  |         |
+| `DBnn_S3_PATH`             | Key prefix inside the bucket                                 |         |
+| `DBnn_S3_REGION`           | Region                                                       |         |
+| `DBnn_S3_HOST`             | Host name of an S3 compatible service. Unset uses AWS        |         |
+| `DBnn_S3_PROTOCOL`         | `https` or `http`, used with `DBnn_S3_HOST`                  | `https` |
+| `DBnn_S3_KEY_ID`           | Access key ID                                                |         |
+| `DBnn_S3_KEY_SECRET`       | Secret access key                                            |         |
+| `DBnn_S3_CERT_CA_FILE`     | CA bundle file used to verify the service                    |         |
+| `DBnn_S3_CERT_SKIP_VERIFY` | Skip certificate verification. Leave this off outside of tests | `FALSE` |
+| `DBnn_S3_EXTRA_OPTS`       | Extra arguments for `aws s3 cp`, separated by spaces         |         |
 
-Options that are related to the value of `DEFAULT_BACKUP_LOCATION`
+Without `DBnn_S3_KEY_ID`, the AWS CLI looks for credentials on its own, such as
+an instance or task role.
 
-###### Filesystem
+For backups that an attacker with the container's credentials cannot destroy,
+give the access key permission to write objects only, turn on bucket versioning
+or object lock, expire old backups with a bucket lifecycle rule, and leave
+`DBnn_CLEANUP_TIME` unset.
 
-If `DEFAULT_BACKUP_LOCTION` = `FILESYSTEM` then the following options are used:
+### Notification
 
-| Variable                             | Description                                                                                           | Default                               |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| `DEFAULT_CREATE_LATEST_SYMLINK`      | Create a symbolic link pointing to last backup in this format: `latest-(DB_TYPE)_(DB_NAME)_(DB_HOST)` | `TRUE`                                |
-| `DEFAULT_FILESYSTEM_PATH`            | Directory where the database dumps are kept.                                                          | `/backup`                             |
-| `DEFAULT_FILESYSTEM_PATH_PERMISSION` | Permissions to apply to backup directory                                                              | `700`                                 |
-| `DEFAULT_FILESYSTEM_ARCHIVE_PATH`    | Optional Directory where the database dumps archives are kept                                         | `${DEFAULT_FILESYSTEM_PATH}/archive/` |
-| `DEFAULT_FILESYSTEM_PERMISSION`      | Permissions to apply to files.                                                                        | `600`                                 |
+| Variable              | Description                                             |
+| --------------------- | ------------------------------------------------------- |
+| `NOTIFICATION_SCRIPT` | Path of an executable that is run when a job fails      |
 
-###### S3
+The script receives four arguments: the job number, the database type, the
+host and the database name. It is executed directly, not through a shell.
 
-If `DEFAULT_BACKUP_LOCATION` = `S3` then the following options are used:
+## Restore
 
-| Parameter                     | Description                                                                               | Default | `_FILE` |
-| ----------------------------- | ----------------------------------------------------------------------------------------- | ------- | ------- |
-| `DEFAULT_S3_BUCKET`           | S3 Bucket name e.g. `mybucket`                                                            |         | x       |
-| `DEFAULT_S3_KEY_ID`           | S3 Key ID (Optional)                                                                      |         | x       |
-| `DEFAULT_S3_KEY_SECRET`       | S3 Key Secret (Optional)                                                                  |         | x       |
-| `DEFAULT_S3_PATH`             | S3 Pathname to save to (must NOT end in a trailing slash e.g. '`backup`')                 |         | x       |
-| `DEFAULT_S3_REGION`           | Define region in which bucket is defined. Example: `ap-northeast-2`                       |         | x       |
-| `DEFAULT_S3_HOST`             | Hostname (and port) of S3-compatible service, e.g. `minio:8080`. Defaults to AWS.         |         | x       |
-| `DEFAULT_S3_PROTOCOL`         | Protocol to connect to `DEFAULT_S3_HOST`. Either `http` or `https`. Defaults to `https`.  | `https` | x       |
-| `DEFAULT_S3_EXTRA_OPTS`       | Add any extra options to the end of the `aws-cli` process execution                       |         | x       |
-| `DEFAULT_S3_CERT_CA_FILE`     | Map a volume and point to your custom CA Bundle for verification e.g. `/certs/bundle.pem` |         | x       |
-| _*OR*_                        |                                                                                           |         |         |
-| `DEFAULT_S3_CERT_SKIP_VERIFY` | Skip verifying self signed certificates when connecting                                   | `TRUE`  |         |
-
-- When `DEFAULT_S3_KEY_ID` and/or `DEFAULT_S3_KEY_SECRET` is not set, will try to use IAM role assigned (if any) for uploading the backup files to S3 bucket.
-
-###### Azure
-
-If `DEFAULT_BACKUP_LOCATION` = `blobxfer` then the following options are used:.
-
-| Parameter                              | Description                                 | Default             | `_FILE` |
-| -------------------------------------- | ------------------------------------------- | ------------------- | ------- |
-| `DEFAULT_BLOBXFER_STORAGE_ACCOUNT`     | Microsoft Azure Cloud storage account name. |                     | x       |
-| `DEFAULT_BLOBXFER_STORAGE_ACCOUNT_KEY` | Microsoft Azure Cloud storage account key.  |                     | x       |
-| `DEFAULT_BLOBXFER_REMOTE_PATH`         | Remote Azure path                           | `/docker-db-backup` | x       |
-
-> This service uploads files from backup targed directory `DEFAULT_FILESYSTEM_PATH`.
-> If the a cleanup configuration in `DEFAULT_CLEANUP_TIME` is defined, the remote directory on Azure storage will also be cleaned automatically.
-
-##### Hooks
-
-###### Path Options
-
-| Parameter                      | Description                                                                 | Default                 |
-| ------------------------------ | --------------------------------------------------------------------------- | ----------------------- |
-| `DEFAULT_SCRIPT_LOCATION_PRE`  | Location on filesystem inside container to execute bash scripts pre backup  | `/assets/scripts/pre/`  |
-| `DEFAULT_SCRIPT_LOCATION_POST` | Location on filesystem inside container to execute bash scripts post backup | `/assets/scripts/post/` |
-| `DEFAULT_PRE_SCRIPT`           | Fill this variable in with a command to execute pre backing up              |                         |
-| `DEFAULT_POST_SCRIPT`          | Fill this variable in with a command to execute post backing up             |                         |
-
-###### Pre Backup
-
-If you want to execute a custom script before a backup starts, you can drop bash scripts with the extension of `.sh` in the location defined in `DB01_SCRIPT_LOCATION_PRE`. See the following example to utilize:
+Verify the checksum, then decrypt and decompress into the database client.
 
 ```bash
-$ cat pre-script.sh
-##!/bin/bash
-
-# #### Example Pre Script
-# #### $1=DBXX_TYPE (Type of Backup)
-# #### $2=DBXX_HOST (Backup Host)
-# #### $3=DBXX_NAME (Name of Database backed up
-# #### $4=BACKUP START TIME (Seconds since Epoch)
-# #### $5=BACKUP FILENAME (Filename)
-
-echo "${1} Backup Starting on ${2} for ${3} at ${4}. Filename: ${5}"
+sha256sum -c db01_mariadb_app_db_20261219-030000.sql.zst.sha256
 ```
 
-    ## script DBXX_TYPE DBXX_HOST DBXX_NAME STARTEPOCH BACKUP_FILENAME
-    ${f} "${backup_job_db_type}" "${backup_job_db_host}" "${backup_job_db_name}" "${backup_routines_start_time}" "${backup_job_file}"
-
-Outputs the following on the console:
-
-`mysql Backup Starting on example-db for example at 1647370800. Filename: mysql_example_example-db_202200315-000000.sql.bz2`
-
-###### Post backup
-
-If you want to execute a custom script at the end of a backup, you can drop bash scripts with the extension of `.sh` in the location defined in `DB01_SCRIPT_LOCATION_POST`. Also to support legacy users `/assets/custom-scripts` is also scanned and executed.See the following example to utilize:
+Decrypt a `.gpg` file first, with the private key or the passphrase:
 
 ```bash
-$ cat post-script.sh
-##!/bin/bash
-
-# #### Example Post Script
-# #### $1=EXIT_CODE (After running backup routine)
-# #### $2=DBXX_TYPE (Type of Backup)
-# #### $3=DBXX_HOST (Backup Host)
-# #### #4=DBXX_NAME (Name of Database backed up
-# #### $5=BACKUP START TIME (Seconds since Epoch)
-# #### $6=BACKUP FINISH TIME (Seconds since Epoch)
-# #### $7=BACKUP TOTAL TIME (Seconds between Start and Finish)
-# #### $8=BACKUP FILENAME (Filename)
-# #### $9=BACKUP FILESIZE
-# #### $10=HASH (If CHECKSUM enabled)
-# #### $11=MOVE_EXIT_CODE
-
-echo "${1} ${2} Backup Completed on ${3} for ${4} on ${5} ending ${6} for a duration of ${7} seconds. Filename: ${8} Size: ${9} bytes MD5: ${10}"
+gpg --output backup.sql.zst --decrypt backup.sql.zst.gpg
 ```
 
-      ## script EXIT_CODE DB_TYPE DB_HOST DB_NAME STARTEPOCH FINISHEPOCH DURATIONEPOCH BACKUP_FILENAME FILESIZE CHECKSUMVALUE
-      ${f} "${exit_code}" "${dbtype}" "${backup_job_db_host}" "${backup_job_db_name}" "${backup_routines_start_time}" "${backup_routines_finish_time}" "${backup_routines_total_time}" "${backup_job_file}" "${filesize}" "${checksum_value}" "${move_exit_code}
+| Type            | Command                                                             |
+| --------------- | ------------------------------------------------------------------- |
+| MySQL, MariaDB  | `zstd -dc backup.sql.zst \| mariadb -h HOST -u USER -p DATABASE`    |
+| PostgreSQL      | `zstd -dc backup.sql.zst \| psql -h HOST -U USER -d DATABASE`       |
+| MongoDB         | `zstd -dc backup.archive.zst \| mongorestore --uri URI --archive`   |
+| Redis           | Stop the server, replace its `dump.rdb` with the decompressed file, start it |
+| SQLite          | `zstd -d backup.sqlite3.zst`, then put the file in place            |
 
-Outputs the following on the console:
-
-`0 mysql Backup Completed on example-db for example on 1647370800 ending 1647370920 for a duration of 120 seconds. Filename: mysql_example_example-db_202200315-000000.sql.bz2 Size: 7795 bytes Hash: 952fbaafa30437494fdf3989a662cd40 0`
-
-If you wish to change the size value from bytes to megabytes set environment variable `DB01_SIZE_VALUE=megabytes`
-
-You must make your scripts executable otherwise there is an internal check that will skip trying to run it otherwise.
-If for some reason your filesystem or host is not detecting it right, use the environment variable `DB01_POST_SCRIPT_SKIP_X_VERIFY=TRUE` to bypass.
-
-#### Job Backup Options
-
-If `DEFAULT_` variables are set and you do not wish for the settings to carry over into your jobs, you can set the appropriate environment variable with the value of `unset`.
-Otherwise, override them per backup job. Additional backup jobs can be scheduled by using `DB02_`,`DB03_`,`DB04_` ... prefixes. See [Specific Database Options](#specific-database-options) which may overrule this list.
-
-| Parameter   | Description                                                                                    | Default | `_FILE` |
-| ----------- | ---------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DB01_TYPE` | Type of DB Server to backup `couch` `influx` `mysql` `mssql` `pgsql` `mongo` `redis` `sqlite3` |         |         |
-| `DB01_HOST` | Server Hostname e.g. `mariadb`. For `sqlite3`, full path to DB file e.g. `/backup/db.sqlite3`  |         | x       |
-| `DB01_NAME` | Schema Name e.g. `database`                                                                    |         | x       |
-| `DB01_USER` | username for the database(s) - Can use `root` for MySQL                                        |         | x       |
-| `DB01_PASS` | (optional if DB doesn't require it) password for the database                                  |         | x       |
-
-| Variable                       | Description                                                                                               | Default      |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------- | ------------ |
-| `DB01_BACKUP_LOCATION`         | Backup to `FILESYSTEM`, `blobxfer` or `S3` compatible services like S3, Minio, Wasabi                     | `FILESYSTEM` |
-| `DB01_CHECKSUM`                | Either `MD5` or `SHA1` or `NONE`                                                                          | `MD5`        |
-| `DB01_EXTRA_BACKUP_OPTS`       | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |              |
-| `DB01_EXTRA_ENUMERATION_OPTS`  | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command`       |              |
-| `DB01_EXTRA_OPTS`              | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |              |
-| `DB01_LOG_LEVEL`               | Log output on screen and in files `INFO` `NOTICE` `ERROR` `WARN` `DEBUG`                                  | `debug`      |
-| `DB01_RESOURCE_OPTIMIZED`      | Perform operations at a lower priority to the CPU and IO scheduler                                        | `FALSE`      |
-| `DB01_SKIP_AVAILABILITY_CHECK` | Before backing up - skip connectivity check                                                               | `FALSE`      |
-
-##### Compression Options
-
-| Variable                            | Description                                                                                    | Default        |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------- | -------------- |
-| `DB01_COMPRESSION`                  | Use either Gzip `GZ`, Bzip2 `BZ`, XZip `XZ`, ZSTD `ZSTD` or none `NONE`                        | `ZSTD`         |
-| `DB01_COMPRESSION_LEVEL`            | Numerical value of what level of compression to use, most allow `1` to `9`                     | `3`            |
-|                                     | except for `ZSTD` which allows for `1` to `19`                                                 |                |
-| `DB01_GZ_RSYNCABLE`                 | Use `--rsyncable` (gzip only) for faster rsync transfers and incremental backup deduplication. | `FALSE`        |
-| `DB01_ENABLE_PARALLEL_COMPRESSION`  | Use multiple cores when compressing backups `TRUE` or `FALSE`                                  | `TRUE`         |
-| `DB01_PARALLEL_COMPRESSION_THREADS` | Maximum amount of threads to use when compressing - Integer value e.g. `8`                     | `autodetected` |
-
-##### Encryption Options
-
-Encryption will occur after compression and the resulting filename will have a `.gpg` suffix
-
-| Variable                   | Description                                  | Default | `_FILE` |
-| -------------------------- | -------------------------------------------- | ------- | ------- |
-| `DB01_ENCRYPT`             | Encrypt file after backing up with GPG       | `FALSE` |         |
-| `DB01_ENCRYPT_PASSPHRASE`  | Passphrase to encrypt file with GPG          |         | x       |
-| _or_                       |                                              |         |         |
-| `DB01_ENCRYPT_PUBLIC_KEY`  | Path of public key to encrypt file with GPG  |         | x       |
-| `DB01_ENCRYPT_PRIVATE_KEY` | Path of private key to encrypt file with GPG |         | x       |
-
-##### Scheduling Options
-
-| Variable                     | Description                                                                                                                                    | Default |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
-| `DB01_BACKUP_INTERVAL`       | How often to do a backup, in minutes after the first backup. Defaults to 1440 minutes, or once per day.                                        | `1440`  |
-| `DB01_BACKUP_BEGIN`          | What time to do the initial backup. Defaults to immediate. (`+1`)                                                                              | `+0`    |
-|                              | Must be in one of four formats:                                                                                                                |         |
-|                              | Absolute HHMM, e.g. `2330` or `0415`                                                                                                           |         |
-|                              | Relative +MM, i.e. how many minutes after starting the container, e.g. `+0` (immediate), `+10` (in 10 minutes), or `+90` in an hour and a half |         |
-|                              | Full datestamp e.g. `2023-12-21 23:30:00`                                                                                                      |         |
-|                              | Cron expression e.g. `30 23 * * *` [Understand the format](https://en.wikipedia.org/wiki/Cron) - _BACKUP_INTERVAL is ignored_                  |         |
-| `DB01_CLEANUP_TIME`          | Value in minutes to delete old backups (only fired when backup interval executes)                                                              | `FALSE` |
-|                              | 1440 would delete anything above 1 day old. You don't need to set this variable if you want to hold onto everything.                           |         |
-| `DB01_ARCHIVE_TIME`          | Value in minutes to move all files files older than (x) from `DB01_BACKUP_FILESYSTEM_PATH`                                                     |         |
-|                              | to `DB01_BACKUP_FILESYSTEM_ARCHIVE_PATH` - which is useful when pairing against an external backup system.                                     |         |
-| `DB01_BACKUP_BLACKOUT_BEGIN` | Use `HHMM` notation to start a blackout period where no backups occur eg `0420`                                                                |         |
-| `DB01_BACKUP_BLACKOUT_END`   | Use `HHMM` notation to set the end period where no backups occur eg `0430`                                                                     |         |
-
-##### Specific Database Options
-
-###### CouchDB
-
-| Variable    | Description  | Default | `_FILE` |
-| ----------- | ------------ | ------- | ------- |
-| `DB01_PORT` | CouchDB Port | `5984`  | x       |
-
-###### InfluxDB
-
-| Variable              | Description                                                                                             | Default | `_FILE` |
-| --------------------- | ------------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DB01_PORT`           | InfluxDB Port                                                                                           |         | x       |
-|                       | Version 1.x                                                                                             | `8088`  |         |
-|                       | Version 2.x                                                                                             | `8086`  |         |
-| `DB01_INFLUX_VERSION` | What Version of Influx are you backing up from `1`.x or `2` series - amd64 and aarch/armv8 only for `2` | `2`     |         |
-
-> Your Organization will be mapped to `DB_USER` and your root token will need to be mapped to `DB_PASS`.
-> You may use `DB_NAME=ALL` to backup the entire set of databases.
-> For `DB_HOST` use syntax of `http(s)://db-name`
-
-###### MariaDB/MySQL
-
-| Variable                        | Description                                                                                               | Default                   | `_FILE` |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------- | ------- |
-| `DB01_EXTRA_OPTS`               | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |                           |         |
-| `DB01_EXTRA_BACKUP_OPTS`        | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |                           |         |
-| `DB01_EXTRA_ENUMERATION_OPTS`   | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command`       |                           |         |
-| `DB01_NAME`                     | Schema Name e.g. `database` or `ALL` to backup all databases the user has access to.                      |                           |         |
-|                                 | Backup multiple by separating with commas eg `db1,db2`                                                    |                           | x       |
-| `DB01_NAME_EXCLUDE`             | If using `ALL` - use this as to exclude databases separated via commas from being backed up               |                           | x       |
-| `DB01_SPLIT_DB`                 | If using `ALL` - use this to split each database into its own file as opposed to one singular file        | `FALSE`                   |         |
-| `DB01_PORT`                     | MySQL / MariaDB Port                                                                                      | `3306`                    | x       |
-| `DB01_MYSQL_EVENTS`             | Backup Events for                                                                                         | `TRUE`                    |         |
-| `DB01_MYSQL_MAX_ALLOWED_PACKET` | Max allowed packet                                                                                        | `512M`                    |         |
-| `DB01_MYSQL_SINGLE_TRANSACTION` | Backup in a single transaction                                                                            | `TRUE`                    |         |
-| `DB01_MYSQL_STORED_PROCEDURES`  | Backup stored procedures                                                                                  | `TRUE`                    |         |
-| `DB01_MYSQL_ENABLE_TLS`         | Enable TLS functionality                                                                                  | `FALSE`                   |         |
-| `DB01_MYSQL_TLS_VERIFY`         | (optional) If using TLS (by means of MYSQL*TLS*\* variables) verify remote host                           | `FALSE`                   |         |
-| `DB01_MYSQL_TLS_VERSION`        | What TLS `v1.1` `v1.2` `v1.3` version to utilize                                                          | `TLSv1.1,TLSv1.2,TLSv1.3` |         |
-| `DB01_MYSQL_TLS_CA_FILE`        | Filename to load custom CA certificate for connecting via TLS                                             | `/etc/ssl/cert.pem`       | x       |
-| `DB01_MYSQL_TLS_CERT_FILE`      | Filename to load client certificate for connecting via TLS                                                |                           | x       |
-| `DB01_MYSQL_TLS_KEY_FILE`       | Filename to load client key for connecting via TLS                                                        |                           | x       |
-
-###### Microsoft SQL
-
-| Variable          | Description                             | Default    | `_FILE` |
-| ----------------- | --------------------------------------- | ---------- | ------- |
-| `DB01_PORT`       | Microsoft SQL Port                      | `1433`     | x       |
-| `DB01_MSSQL_MODE` | Backup `DATABASE` or `TRANSACTION` logs | `DATABASE` |
-
-###### MongoDB
-
-| Variable                | Description                                                                                                                          | Default | `_FILE` |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------- | ------- |
-| `DB01_AUTH`             | (Optional) Authentication Database                                                                                                   |         |         |
-| `DB01_PORT`             | MongoDB Port                                                                                                                         | `27017` | x       |
-| `DB01_MONGO_CUSTOM_URI` | If you wish to override the MongoDB Connection string enter it here e.g. `mongodb+srv://username:password@cluster.id.mongodb.net`    |         | x       |
-|                         | This environment variable will be parsed and populate the `DB_NAME` and `DB_HOST` variables to properly build your backup filenames. |         |         |
-|                         | You can override them by making your own entries                                                                                     |         |         |
-
-###### Postgresql
-
-| Variable                      | Description                                                                                               | Default | `_FILE` |
-| ----------------------------- | --------------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DB01_AUTH`                   | (Optional) Authentication Database                                                                        |         |         |
-| `DB01_BACKUP_GLOBALS`         | Backup Globals after backing up database (forces `TRUE` if `\_NAME=ALL``)                                 | `FALSE` |         |
-| `DB01_EXTRA_OPTS`             | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |         |         |
-| `DB01_EXTRA_BACKUP_OPTS`      | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |         |         |
-| `DB01_EXTRA_ENUMERATION_OPTS` | Pass extra arguments to the database enumeration command only, add them here e.g. `--extra-command`       |         |         |
-| `DB01_NAME`                   | Schema Name e.g. `database` or `ALL` to backup all databases the user has access to.                      |         |         |
-|                               | Backup multiple by separating with commas eg `db1,db2`                                                    |         | x       |
-| `DB01_SPLIT_DB`               | If using `ALL` - use this to split each database into its own file as opposed to one singular file        | `FALSE` |         |
-| `DB01_PORT`                   | PostgreSQL Port                                                                                           | `5432`  | x       |
-
-###### Redis
-
-| Variable                 | Description                                                                                               | Default | `_FILE` |
-| ------------------------ | --------------------------------------------------------------------------------------------------------- | ------- | ------- |
-| `DB01_EXTRA_OPTS`        | Pass extra arguments to the backup and database enumeration command, add them here e.g. `--extra-command` |         |         |
-| `DB01_EXTRA_BACKUP_OPTS` | Pass extra arguments to the backup command only, add them here e.g. `--extra-command`                     |         |         |
-| `DB01_PORT`              | Redis Port                                                                                                | `6379`  | x       |
-
-###### SQLite
-
-| Variable    | Description                                              | Default | `_FILE` |
-| ----------- | -------------------------------------------------------- | ------- | ------- |
-| `DB01_HOST` | Enter the full path to DB file e.g. `/backup/db.sqlite3` |         | x       |
-
-##### Specific Storage Options
-
-Options that are related to the value of `DB01_BACKUP_LOCATION`
-
-###### Filesystem
-
-If `DB01_BACKUP_LOCTION` = `FILESYSTEM` then the following options are used:
-
-| Variable                          | Description                                                                                           | Default                            |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| `DB01_CREATE_LATEST_SYMLINK`      | Create a symbolic link pointing to last backup in this format: `latest-(DB_TYPE)-(DB_NAME)-(DB_HOST)` | `TRUE`                             |
-| `DB01_FILESYSTEM_PATH`            | Directory where the database dumps are kept.                                                          | `/backup`                          |
-| `DB01_FILESYSTEM_PATH_PERMISSION` | Permissions to apply to backup directory                                                              | `700`                              |
-| `DB01_FILESYSTEM_ARCHIVE_PATH`    | Optional Directory where the database dumps archives are kept                                         | `${DB01_FILESYSTEM_PATH}/archive/` |
-| `DB01_FILESYSTEM_PERMISSION`      | Directory and File permissions to apply to files.                                                     | `600`                              |
-
-###### S3
-
-If `DB01_BACKUP_LOCATION` = `S3` then the following options are used:
-
-| Parameter                  | Description                                                                               | Default | `_FILE` |
-| -------------------------- | ----------------------------------------------------------------------------------------- | ------- | ------- |
-| `DB01_S3_BUCKET`           | S3 Bucket name e.g. `mybucket`                                                            |         | x       |
-| `DB01_S3_KEY_ID`           | S3 Key ID (Optional)                                                                      |         | x       |
-| `DB01_S3_KEY_SECRET`       | S3 Key Secret (Optional)                                                                  |         | x       |
-| `DB01_S3_PATH`             | S3 Pathname to save to (must NOT end in a trailing slash e.g. '`backup`')                 |         | x       |
-| `DB01_S3_REGION`           | Define region in which bucket is defined. Example: `ap-northeast-2`                       |         | x       |
-| `DB01_S3_HOST`             | Hostname (and port) of S3-compatible service, e.g. `minio:8080`. Defaults to AWS.         |         | x       |
-| `DB01_S3_PROTOCOL`         | Protocol to connect to `DB01_S3_HOST`. Either `http` or `https`. Defaults to `https`.     | `https` | x       |
-| `DB01_S3_EXTRA_OPTS`       | Add any extra options to the end of the `aws-cli` process execution                       |         | x       |
-| `DB01_S3_CERT_CA_FILE`     | Map a volume and point to your custom CA Bundle for verification e.g. `/certs/bundle.pem` |         | x       |
-| _*OR*_                     |                                                                                           |         |         |
-| `DB01_S3_CERT_SKIP_VERIFY` | Skip verifying self signed certificates when connecting                                   | `TRUE`  |         |
-
-> When `DB01_S3_KEY_ID` and/or `DB01_S3_KEY_SECRET` is not set, will try to use IAM role assigned (if any) for uploading the backup files to S3 bucket.
-
-###### Azure
-
-If `DB01_BACKUP_LOCATION` = `blobxfer` then the following options are used:.
-
-| Parameter                           | Description                                 | Default             | `_FILE` |
-| ----------------------------------- | ------------------------------------------- | ------------------- | ------- |
-| `DB01_BLOBXFER_STORAGE_ACCOUNT`     | Microsoft Azure Cloud storage account name. |                     | x       |
-| `DB01_BLOBXFER_STORAGE_ACCOUNT_KEY` | Microsoft Azure Cloud storage account key.  |                     | x       |
-| `DB01_BLOBXFER_REMOTE_PATH`         | Remote Azure path                           | `/docker-db-backup` | x       |
-
-> This service uploads files from backup directory `DB01_BACKUP_FILESYSTEM_PATH`.
-> If the a cleanup configuration in `DB01_CLEANUP_TIME` is defined, the remote directory on Azure storage will also be cleaned automatically.
-
-##### Hooks
-
-###### Path Options
-
-| Parameter                   | Description                                                                 | Default                 |
-| --------------------------- | --------------------------------------------------------------------------- | ----------------------- |
-| `DB01_SCRIPT_LOCATION_PRE`  | Location on filesystem inside container to execute bash scripts pre backup  | `/assets/scripts/pre/`  |
-| `DB01_SCRIPT_LOCATION_POST` | Location on filesystem inside container to execute bash scripts post backup | `/assets/scripts/post/` |
-| `DB01_PRE_SCRIPT`           | Fill this variable in with a command to execute pre backing up              |                         |
-| `DB01_POST_SCRIPT`          | Fill this variable in with a command to execute post backing up             |                         |
-
-###### Pre Backup
-
-If you want to execute a custom script before a backup starts, you can drop bash scripts with the extension of `.sh` in the location defined in `DB01_SCRIPT_LOCATION_PRE`. See the following example to utilize:
+The image contains every client used above, so a restore can run from it:
 
 ```bash
-$ cat pre-script.sh
-##!/bin/bash
-
-# #### Example Pre Script
-# #### $1=DB01_TYPE (Type of Backup)
-# #### $2=DB01_HOST (Backup Host)
-# #### $3=DB01_NAME (Name of Database backed up
-# #### $4=BACKUP START TIME (Seconds since Epoch)
-# #### $5=BACKUP FILENAME (Filename)
-
-echo "${1} Backup Starting on ${2} for ${3} at ${4}. Filename: ${5}"
+docker run --rm -it --entrypoint bash -v backups:/backup:ro nethost/backup:3.0
 ```
 
-    ## script DB01_TYPE DB01_HOST DB01_NAME STARTEPOCH BACKUP_FILENAME
-    ${f} "${backup_job_db_type}" "${backup_job_db_host}" "${backup_job_db_name}" "${backup_routines_start_time}" "${backup_job_filename}"
-
-Outputs the following on the console:
-
-`mysql Backup Starting on example-db for example at 1647370800. Filename: mysql_example_example-db_202200315-000000.sql.bz2`
-
-###### Post backup
-
-If you want to execute a custom script at the end of a backup, you can drop bash scripts with the extension of `.sh` in the location defined in `DB01_SCRIPT_LOCATION_POST`. Also to support legacy users `/assets/custom-scripts` is also scanned and executed.See the following example to utilize:
-
-```bash
-$ cat post-script.sh
-##!/bin/bash
-
-# #### Example Post Script
-# #### $1=EXIT_CODE (After running backup routine)
-# #### $2=DB_TYPE (Type of Backup)
-# #### $3=DB_HOST (Backup Host)
-# #### #4=DB_NAME (Name of Database backed up
-# #### $5=BACKUP START TIME (Seconds since Epoch)
-# #### $6=BACKUP FINISH TIME (Seconds since Epoch)
-# #### $7=BACKUP TOTAL TIME (Seconds between Start and Finish)
-# #### $8=BACKUP FILENAME (Filename)
-# #### $9=BACKUP FILESIZE
-# #### $10=HASH (If CHECKSUM enabled)
-# #### $11=MOVE_EXIT_CODE
-
-echo "${1} ${2} Backup Completed on ${3} for ${4} on ${5} ending ${6} for a duration of ${7} seconds. Filename: ${8} Size: ${9} bytes MD5: ${10}"
-```
-
-      ## script EXIT_CODE DB_TYPE DB_HOST DB_NAME STARTEPOCH FINISHEPOCH DURATIONEPOCH BACKUP_FILENAME FILESIZE CHECKSUMVALUE
-      ${f} "${exit_code}" "${dbtype}" "${dbhost}" "${dbname}" "${backup_routines_start_time}" "${backup_routines_finish_time}" "${backup_routines_total_time}" "${backup_job_filename}" "${filesize}" "${checksum_value}" "${move_exit_code}
-
-Outputs the following on the console:
-
-`0 mysql Backup Completed on example-db for example on 1647370800 ending 1647370920 for a duration of 120 seconds. Filename: mysql_example_example-db_202200315-000000.sql.bz2 Size: 7795 bytes Hash: 952fbaafa30437494fdf3989a662cd40 0`
-
-If you wish to change the size value from bytes to megabytes set environment variable `DB01_SIZE_VALUE=megabytes`
-
-You must make your scripts executable otherwise there is an internal check that will skip trying to run it otherwise.
-If for some reason your filesystem or host is not detecting it right, use the environment variable `DB01_POST_SCRIPT_SKIP_X_VERIFY=TRUE` to bypass.
-
-#### Notifications
-
-This image has capabilities on sending notifications via a handful of services when a backup job fails. This is a global option that cannot be individually set per backup job.
-
-| Parameter              | Description                                                                       | Default |
-| ---------------------- | --------------------------------------------------------------------------------- | ------- |
-| `ENABLE_NOTIFICATIONS` | Enable Notifications                                                              | `FALSE` |
-| `NOTIFICATION_TYPE`    | `CUSTOM` `EMAIL` `MATRIX` `MATTERMOST` `ROCKETCHAT` - Seperate Multiple by commas |         |
-
-##### Custom Notifications
-
-The following is sent to the custom script. Use how you wish:
-
-```
-$1 unix timestamp
-$2 logfile
-$3 errorcode
-$4 subject
-$5 body/error message
-```
-
-| Parameter                    | Description                                             | Default |
-| ---------------------------- | ------------------------------------------------------- | ------- |
-| `NOTIFICATION_CUSTOM_SCRIPT` | Path and name of custom script to execute notification. |         |
-
-##### Email Notifications
-
-See more details in the base image listed above for more mail environment variables.
-
-| Parameter   | Description                                                                               | Default | `_FILE` |
-| ----------- | ----------------------------------------------------------------------------------------- | ------- | ------- |
-| `MAIL_FROM` | What email address to send mail from for errors                                           |         |         |
-| `MAIL_TO`   | What email address to send mail to for errors. Send to multiple by seperating with comma. |         |         |
-| `SMTP_HOST` | What SMTP server to use for sending mail                                                  |         | x       |
-| `SMTP_PORT` | What SMTP port to use for sending mail                                                    |         | x       |
-
-##### Matrix Notifications
-
-Fetch a `MATRIX_ACCESS_TOKEN`:
-
-```
-curl -XPOST -d '{"type":"m.login.password", "user":"myuserid", "password":"mypass"}' "https://matrix.org/_matrix/client/r0/login"
-```
-
-Copy the JSON response `access_token` that will look something like this:
-
-```
-{"access_token":"MDAxO...blahblah","refresh_token":"MDAxO...blahblah","home_server":"matrix.org","user_id":"@myuserid:matrix.org"}
-```
-
-| Parameter             | Description                                                                              | Default | `_FILE` |
-| --------------------- | ---------------------------------------------------------------------------------------- | ------- | ------- |
-| `MATRIX_HOST`         | URL (https://matrix.example.com) of Matrix Homeserver                                    |         | x       |
-| `MATRIX_ROOM`         | Room ID eg `\!abcdef:example.com` to send to. Send to multiple by seperating with comma. |         | x       |
-| `MATRIX_ACCESS_TOKEN` | Access token of user authorized to send to room                                          |         | x       |
-
-##### Mattermost Notifications
-
-| Parameter                | Description                                                                                  | Default | `_FILE` |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ------- | ------- |
-| `MATTERMOST_WEBHOOK_URL` | Full URL to send webhook notifications to                                                    |         | x       |
-| `MATTERMOST_RECIPIENT`   | Channel or User to send Webhook notifications to. Send to multiple by seperating with comma. |         | x       |
-| `MATTERMOST_USERNAME`    | Username to send as eg `tiredofit`                                                           |         | x       |
-
-##### Rocketchat Notifications
-
-| Parameter                | Description                                                                                  | Default | `_FILE` |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ------- | ------- |
-| `ROCKETCHAT_WEBHOOK_URL` | Full URL to send webhook notifications to                                                    |         | x       |
-| `ROCKETCHAT_RECIPIENT`   | Channel or User to send Webhook notifications to. Send to multiple by seperating with comma. |         | x       |
-| `ROCKETCHAT_USERNAME`    | Username to send as eg `tiredofit`                                                           |         | x       |
-
-## Maintenance
-
-### Shell Access
-
-For debugging and maintenance purposes you may want access the containers shell.
-
-`bash
-docker exec -it (whatever your container name is) bash
-`
-
-### Manual Backups
-
-Manual Backups can be performed by entering the container and typing `backup-now`. This will execute all the backup tasks that are scheduled by means of the `BACKUPXX_` variables. Alternatively if you wanted to execute a job on its own you could simply type `backup01-now` (or whatever your number would be). There is no concurrency, and jobs will be executed sequentially.
-
-- Recently there was a request to have the container work with Kubernetes cron scheduling. This can theoretically be accomplished by setting the container `MODE=MANUAL` and then setting `MANUAL_RUN_FOREVER=FALSE` - You would also want to disable a few features from the upstream base images specifically `CONTAINER_ENABLE_SCHEDULING` and `CONTAINER_ENABLE_MONITORING`. This should allow the container to start, execute a backup by executing and then exit cleanly. An alternative way to running the script is to execute `/etc/services.available/10-db-backup/run`.
-
-### Restoring Databases
-
-Entering in the container and executing `restore` will execute a menu based script to restore your backups - MariaDB, Postgres, and Mongo supported.
-
-You will be presented with a series of menus allowing you to choose:
-
-- What file to restore
-- What type of DB Backup
-- What Host to restore to
-- What Database Name to restore to
-- What Database User to use
-- What Database Password to use
-- What Database Port to use
-
-The image will try to do auto detection based on the filename for the type, hostname, and database name.
-The image will also allow you to use environment variables or Docker secrets used to backup the images
-
-The script can also be executed skipping the interactive mode by using the following syntax/
-
-    `restore <filename> <db_type> <db_hostname> <db_name> <db_user> <db_pass> <db_port>`
-
-If you only enter some of the arguments you will be prompted to fill them in.
+Restore a backup into a scratch database from time to time. A backup that has
+never been restored is not yet known to work.
 
 ## License
 

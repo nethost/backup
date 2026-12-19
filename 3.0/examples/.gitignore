@@ -1,5 +1,4 @@
-# See http://help.github.com/ignore-files/ for more about ignoring files.
-
-# Example container mounted folders
+# Example container mounted folders and secrets
 **/backups/
 **/db/
+**/*_password.txt
