@@ -14,6 +14,25 @@ A backup is stored only when every step succeeded. If a dump, the compression,
 the encryption or the upload fails, nothing is stored, the job is reported as
 failed, and old backups are left alone.
 
+## Registries
+
+The same image is published to three registries, for `linux/amd64` and
+`linux/arm64`. Pull from whichever is closest.
+
+| Registry                  | Image                                                  |
+| ------------------------- | ------------------------------------------------------ |
+| Docker Hub                | `nethost/backup:3.0`                                   |
+| GitHub Container Registry | `ghcr.io/nethost/backup:3.0`                           |
+| Aliyun, Shanghai          | `registry.cn-shanghai.aliyuncs.com/nethost/backup:3.0` |
+
+```bash
+docker pull ghcr.io/nethost/backup:3.0
+```
+
+The Aliyun copy has the same layers under Docker v2 media types, so its digest
+differs from the other two. Pulling it needs `docker login
+registry.cn-shanghai.aliyuncs.com` while the repository is private.
+
 ## Quick start
 
 ```yaml
