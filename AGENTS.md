@@ -11,7 +11,7 @@ databases on a schedule. Read [README.md](README.md) for what a user sees.
 | `3.0/Dockerfile`            | The image. Clients come from apt and one pinned archive  |
 | `3.0/tests/run.sh`          | End-to-end tests against real servers in Docker          |
 | `3.0/examples/compose.yml`  | The example a user copies                                |
-| `3.0/build.sh`              | Builds and pushes both architectures. Publishes: ask first |
+| `3.0/build.sh`              | Builds both architectures and pushes to Docker Hub, ghcr and Aliyun. Publishes: ask first. `DRY_RUN=1` pushes nothing |
 
 ## Commands
 

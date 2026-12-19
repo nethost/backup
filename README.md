@@ -332,7 +332,18 @@ cd 3.0
 docker build -t nethost/backup:3.0 .
 ```
 
-`build.sh` builds and pushes the image for `linux/amd64` and `linux/arm64`.
+`build.sh` builds the image for `linux/amd64` and `linux/arm64` and pushes it
+to Docker Hub, GitHub Container Registry and Aliyun Container Registry. Log in
+to each with `docker login` first. Print the commands without pushing:
+
+```bash
+DRY_RUN=1 ./build.sh
+```
+
+`TAG` sets the tag and `REGISTRIES` limits the registries, such as
+`REGISTRIES=docker.io`. Aliyun accepts neither OCI image indexes nor build
+provenance, so it gets the same layers under Docker v2 media types, and its
+digest differs from the other two.
 
 | Build argument            | Description                                      | Default                  |
 | ------------------------- | ------------------------------------------------ | ------------------------ |
