@@ -393,7 +393,6 @@ EOF
                 else
                     backup_job_db_port=${backup_job_db_port:-27017}
                     [[ ( -n "${backup_job_db_user}" ) ]] && MONGO_USER_STR=" --username ${backup_job_db_user}"
-                    [[ ( -n "${backup_job_db_pass}" ) ]] && MONGO_PASS_STR=" --password ${backup_job_db_pass}"
                     [[ ( -n "${backup_job_db_name}" ) ]] && MONGO_DB_STR=" --db ${backup_job_db_name}"
                     [[ ( -n "${backup_job_db_auth}" ) ]] && MONGO_AUTH_STR=" --authenticationDatabase ${backup_job_db_auth}"
                 fi
@@ -446,6 +445,7 @@ EOF
                 esac
                 dbtype=mssql
                 backup_job_db_port=${backup_job_db_port:-1433}
+                if [ -n "${backup_job_db_pass}" ] ; then export SQLCMDPASSWORD=${backup_job_db_pass} ; fi
             ;;
             postgres* | "pgsql" )
                 dbtype=pgsql
@@ -456,7 +456,7 @@ EOF
             "redis" )
                 dbtype=redis
                 backup_job_db_port=${backup_job_db_port:-6379}
-                [[ ( -n "${backup_job_db_pass}" ) ]] && REDIS_PASS_STR=" -a ${backup_job_db_pass}"
+                if [ -n "${backup_job_db_pass}" ] ; then export REDISCLI_AUTH=${backup_job_db_pass} ; fi
             ;;
             sqlite* )
                 dbtype=sqlite3
@@ -498,7 +498,12 @@ backup_couch() {
     prepare_dbbackup
     backup_job_filename=couch_${backup_job_db_name}_${backup_job_db_host#*//}_${now}.txt
     backup_job_filename_base=couch_${backup_job_db_name}_${backup_job_db_host#*//}
-    compressionzyclonite
+    compression
+    pre_dbbackup ${backup_job_db_name}
+    write_log notice "Dumping CouchDB database: '${backup_job_db_name}' ${compression_string}"
+    if var_true "${DEBUG_BACKUP_COUCH}" ; then debug on; fi
+    run_as_user curl -sSL --fail -X GET ${backup_job_db_host}:${backup_job_db_port}/${backup_job_db_name}/_all_docs?include_docs=true | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
+    pipeline_exit_code "${PIPESTATUS[@]}"
     if var_true "${DEBUG_BACKUP_COUCH}" ; then debug off; fi
     check_exit_code backup "${backup_job_filename}"
     timer backup finish
@@ -550,6 +555,7 @@ backup_influx() {
         ;;
         2 )
             print_debug "[backup_influx] Influx DB Version 2 selected"
+            export INFLUX_TOKEN=${backup_job_db_pass}
             for db in ${db_names}; do
                 prepare_dbbackup
                 if var_true "${DEBUG_BACKUP_INFLUX}" ; then debug on; fi
@@ -560,7 +566,7 @@ backup_influx() {
                 pre_dbbackup "${db}"
                 write_log notice "Dumping Influx2 database: '${db}'"
                 if var_true "${DEBUG_BACKUP_INFLUX}" ; then debug on; fi
-                run_as_user influx backup --org ${backup_job_db_user} ${bucket} --host ${backup_job_db_host}:${backup_job_db_port} --token ${backup_job_db_pass} ${backup_job_extra_opts} ${backup_job_extra_backup_opts} --compression none "${temporary_directory}"/"${backup_job_filename}"
+                run_as_user influx backup --org ${backup_job_db_user} ${bucket} --host ${backup_job_db_host}:${backup_job_db_port} ${backup_job_extra_opts} ${backup_job_extra_backup_opts} --compression none "${temporary_directory}"/"${backup_job_filename}"
                 exit_code=$?
                 check_exit_code backup "${backup_job_filename}"
                 compression
@@ -590,10 +596,17 @@ backup_mongo() {
         mongo_compression="--gzip"
         compression_string="and compressing with gzip"
     fi
+    ## Password and URI go in a config file so they never appear in the process list
+    mongo_config_file="${temporary_directory}"/.mongodump.yaml
+    yaml_quote="'"
+    ( umask 077 ; : > "${mongo_config_file}" )
+    chown "${DBBACKUP_USER}":"${DBBACKUP_GROUP}" "${mongo_config_file}"
     if [ -n "${backup_job_mongo_custom_uri}" ] ; then
-        mongo_backup_parameter="--uri=${backup_job_mongo_custom_uri} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}"
+        printf "uri: '%s'\n" "${backup_job_mongo_custom_uri//${yaml_quote}/${yaml_quote}${yaml_quote}}" >> "${mongo_config_file}"
+        mongo_backup_parameter="--config=${mongo_config_file} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}"
     else
-        mongo_backup_parameter="--host ${backup_job_db_host} --port ${backup_job_db_port} ${MONGO_USER_STR}${MONGO_PASS_STR}${MONGO_AUTH_STR}${MONGO_DB_STR} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}"
+        if [ -n "${backup_job_db_pass}" ] ; then printf "password: '%s'\n" "${backup_job_db_pass//${yaml_quote}/${yaml_quote}${yaml_quote}}" >> "${mongo_config_file}" ; fi
+        mongo_backup_parameter="--config=${mongo_config_file} --host ${backup_job_db_host} --port ${backup_job_db_port} ${MONGO_USER_STR}${MONGO_AUTH_STR}${MONGO_DB_STR} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}"
     fi
     if var_true "${DEBUG_BACKUP_MONGO}" ; then debug off; fi
     pre_dbbackup "${backup_job_db_name}"
@@ -601,6 +614,7 @@ backup_mongo() {
     if var_true "${DEBUG_BACKUP_MONGO}" ; then debug on; fi
     silent run_as_user ${play_fair} mongodump --archive=${temporary_directory}/${backup_job_filename} ${mongo_compression} ${mongo_backup_parameter}
     exit_code=$?
+    rm -f "${mongo_config_file}"
     if var_true "${DEBUG_BACKUP_MONGO}" ; then debug off; fi
     check_exit_code backup "${backup_job_filename}"
     timer backup finish
@@ -622,14 +636,14 @@ backup_mssql() {
             pre_dbbackup "${backup_job_db_name}"
             write_log notice "Dumping MSSQL database: '${backup_job_db_name}'"
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug on; fi
-            silent run_as_user ${play_fair} /opt/mssql-tools18/bin/sqlcmd -C -S ${backup_job_db_host}\,${backup_job_db_port} -U ${backup_job_db_user} -P ${backup_job_db_pass} -Q "BACKUP DATABASE [${backup_job_db_name}] TO DISK = N'${temporary_directory}/${backup_job_filename}' WITH NOFORMAT, NOINIT, NAME = '${backup_job_db_name}-full', SKIP, NOREWIND, NOUNLOAD, STATS = 10"
+            silent run_as_user ${play_fair} /opt/mssql-tools18/bin/sqlcmd -C -S ${backup_job_db_host}\,${backup_job_db_port} -U ${backup_job_db_user} -Q "BACKUP DATABASE [${backup_job_db_name}] TO DISK = N'${temporary_directory}/${backup_job_filename}' WITH NOFORMAT, NOINIT, NAME = '${backup_job_db_name}-full', SKIP, NOREWIND, NOUNLOAD, STATS = 10"
             exit_code=$?
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug off; fi
             backup_job_filename_original=${backup_job_filename}
             compression
             pre_dbbackup all
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug on; fi
-            run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}"
+            run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}" || exit_code=$?
             check_exit_code backup "${backup_job_filename}"
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug off; fi
             timer backup finish
@@ -647,14 +661,14 @@ backup_mssql() {
             pre_dbbackup "${backup_job_db_name}"
             write_log notice "Dumping MSSQL database: '${backup_job_db_name}'"
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug on; fi
-            silent run_as_user ${play_fair} /opt/mssql-tools18/bin/sqlcmd -C -S ${backup_job_db_host}\,${backup_job_db_port} -U ${backup_job_db_user} -P ${backup_job_db_pass} -Q "BACKUP LOG [${backup_job_db_name}] TO DISK = N'${temporary_directory}/${backup_job_filename}' WITH NOFORMAT, NOINIT, NAME = '${backup_job_db_name}-log', SKIP, NOREWIND, NOUNLOAD, STATS = 10"
+            silent run_as_user ${play_fair} /opt/mssql-tools18/bin/sqlcmd -C -S ${backup_job_db_host}\,${backup_job_db_port} -U ${backup_job_db_user} -Q "BACKUP LOG [${backup_job_db_name}] TO DISK = N'${temporary_directory}/${backup_job_filename}' WITH NOFORMAT, NOINIT, NAME = '${backup_job_db_name}-log', SKIP, NOREWIND, NOUNLOAD, STATS = 10"
             exit_code=$?
             if var_true "${DEBUG_BACKUP_MSSQL}" ; then debug off; fi
             backup_job_filename_original=${backup_job_filename}
             compression
             pre_dbbackup all
-            run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}"
-
+            run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}" || exit_code=$?
+            check_exit_code backup "${backup_job_filename}"
             file_encryption
             timer backup finish
             generate_checksum
@@ -704,7 +718,7 @@ backup_mysql() {
                 write_log notice "Dumping MySQL/MariaDB database: '${db}' ${compression_string}"
                 if var_true "${DEBUG_BACKUP_MYSQL}" ; then debug on; fi
                 run_as_user ${play_fair} ${_mysql_prefix}mysqldump --max-allowed-packet=${backup_job_mysql_max_allowed_packet} -h ${backup_job_db_host} -P ${backup_job_db_port} -u${backup_job_db_user} ${events} ${single_transaction} ${stored_procedures} ${mysql_tls_args} ${backup_job_extra_opts} ${backup_job_extra_backup_opts} $db | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
-                exit_code=$?
+                pipeline_exit_code "${PIPESTATUS[@]}"
                 if var_true "${DEBUG_BACKUP_MYSQL}" ; then debug off; fi
                 check_exit_code backup "${backup_job_filename}"
                 timer backup finish
@@ -725,7 +739,7 @@ backup_mysql() {
         write_log notice "Dumping all MySQL / MariaDB databases: '$(echo ${db_names} | xargs | tr ' ' ',')' ${compression_string}"
         if var_true "${DEBUG_BACKUP_MYSQL}" ; then debug on; fi
         run_as_user ${play_fair} ${_mysql_prefix}mysqldump --max-allowed-packet=${backup_job_mysql_max_allowed_packet} -h ${backup_job_db_host} -P ${backup_job_db_port} -u${backup_job_db_user} ${events} ${single_transaction} ${stored_procedures} ${mysql_tls_args} ${backup_job_extra_opts} ${backup_job_extra_backup_opts} --databases $(echo ${db_names} | xargs) | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
-        exit_code=$?
+        pipeline_exit_code "${PIPESTATUS[@]}"
         if var_true "${DEBUG_BACKUP_MYSQL}" ; then debug off; fi
         check_exit_code backup "${backup_job_filename}"
         timer backup finish
@@ -747,9 +761,9 @@ backup_pgsql() {
         print_notice "Dumping PostgresSQL globals: with 'pg_dumpall -g' ${compression_string}"
         if var_true "${DEBUG_BACKUP_PGSQL}" ; then debug on; fi
         run_as_user ${play_fair} pg_dumpall -h "${backup_job_db_host}" -U "${backup_job_db_user}" -p "${backup_job_db_port}" -g ${backup_job_extra_opts} ${backup_job_extra_backup_opts} | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
-        exit_code=$?
+        pipeline_exit_code "${PIPESTATUS[@]}"
         if var_true "${DEBUG_BACKUP_PGSQL}" ; then debug off; fi
-        check_exit_code "${backup_job_filename}"
+        check_exit_code backup "${backup_job_filename}"
         timer backup finish
         file_encryption
         generate_checksum
@@ -796,7 +810,7 @@ backup_pgsql() {
                 write_log notice "Dumping PostgresSQL database: '${db}' ${compression_string}"
                 if var_true "${DEBUG_BACKUP_PGSQL}" ; then debug on; fi
                 run_as_user ${play_fair} pg_dump -h "${backup_job_db_host}" -p "${backup_job_db_port}" -U "${backup_job_db_user}" $db ${backup_job_extra_opts} ${backup_job_extra_backup_opts} | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
-                exit_code=$?
+                pipeline_exit_code "${PIPESTATUS[@]}"
                 if var_true "${DEBUG_BACKUP_PGSQL}" ; then debug off; fi
                 check_exit_code backup "${backup_job_filename}"
                 timer backup finish
@@ -826,7 +840,7 @@ backup_pgsql() {
             pgexclude_arg=$(echo ${pgexclude_arg} --exclude-database=${x_db_name})
         done
         run_as_user ${play_fair} pg_dumpall -h ${backup_job_db_host} -p ${backup_job_db_port} -U ${backup_job_db_user} ${pgexclude_arg} ${backup_job_extra_opts} ${backup_job_extra_backup_opts} | ${compress_cmd} | run_as_user tee "${temporary_directory}"/"${backup_job_filename}" > /dev/null
-        exit_code=$?
+        pipeline_exit_code "${PIPESTATUS[@]}"
         if var_true "${DEBUG_BACKUP_PGSQL}" ; then debug off; fi
         check_exit_code backup "${backup_job_filename}"
         timer backup finish
@@ -846,15 +860,17 @@ backup_redis() {
     backup_job_filename=redis_all_${backup_job_db_host,,}_${now}.rdb
     backup_job_filename_base=redis_${backup_job_db_host,,}
     if var_true "${DEBUG_BACKUP_REDIS}" ; then debug on; fi
-    echo bgsave | silent run_as_user ${play_fair} redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} ${REDIS_PASS_STR} --rdb ${temporary_directory}/${backup_job_filename} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}
+    echo bgsave | silent run_as_user ${play_fair} redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} --rdb ${temporary_directory}/${backup_job_filename} ${backup_job_extra_opts} ${backup_job_extra_backup_opts}
+    redis_rdb_exit_code=$?
+    exit_code=1
     sleep 10
     try=5
     while [ $try -gt 0 ] ; do
-        saved=$(echo 'info Persistence' | redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} ${REDIS_PASS_STR} | awk '/rdb_bgsave_in_progress:0/{print "saved"}')
-        ok=$(echo 'info Persistence' | redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} ${REDIS_PASS_STR} | awk '/rdb_last_bgsave_status:ok/{print "ok"}')
+        saved=$(echo 'info Persistence' | redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} | awk '/rdb_bgsave_in_progress:0/{print "saved"}')
+        ok=$(echo 'info Persistence' | redis-cli -h ${backup_job_db_host} -p ${backup_job_db_port} | awk '/rdb_last_bgsave_status:ok/{print "ok"}')
         if [[ "$saved" = "saved" ]] && [[ "$ok" = "ok" ]]; then
             write_log notice "Redis Backup Complete"
-            exit_code=0
+            exit_code=${redis_rdb_exit_code}
             break
         fi
         try=$((try - 1))
@@ -866,7 +882,7 @@ backup_redis() {
     compression
     pre_dbbackup all
     if var_true "${DEBUG_BACKUP_REDIS}" ; then debug on; fi
-    run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}"
+    run_as_user ${compress_cmd} "${temporary_directory}/${backup_job_filename_original}" || exit_code=$?
     if var_true "${DEBUG_BACKUP_REDIS}" ; then debug off; fi
     timer backup finish
     check_exit_code backup "${backup_job_filename}"
@@ -889,15 +905,15 @@ backup_sqlite3() {
     if var_true "${DEBUG_BACKUP_SQLITE3}" ; then debug on; fi
     silent ${play_fair} sqlite3 "${backup_job_db_host}" ".backup '${temporary_directory}/backup_${now}.sqlite3'"
     exit_code=$?
-    check_exit_code backup "${backup_job_filename}"
-    if [ ! -f "${temporary_directory}"/backup_${now}.sqlite3 ] ; then
-        print_error "SQLite3 backup failed! Exitting"
-        return 1
-    fi
+    if [ "${exit_code}" = "0" ] && [ ! -f "${temporary_directory}"/backup_${now}.sqlite3 ] ; then exit_code=1 ; fi
     compression
-    run_as_user ${play_fair} cat "${temporary_directory}"/backup_${now}.sqlite3 | ${dir_compress_cmd} | run_as_user tee "${temporary_directory}/${backup_job_filename}" > /dev/null
+    if [ "${exit_code}" = "0" ] ; then
+        run_as_user ${play_fair} cat "${temporary_directory}"/backup_${now}.sqlite3 | ${dir_compress_cmd} | run_as_user tee "${temporary_directory}/${backup_job_filename}" > /dev/null
+        pipeline_exit_code "${PIPESTATUS[@]}"
+    fi
     rm -rf "${temporary_directory}"/backup_${now}.sqlite3
     if var_true "${DEBUG_BACKUP_SQLITE3}" ; then debug off; fi
+    check_exit_code backup "${backup_job_filename}"
     timer backup finish
     file_encryption
     generate_checksum
@@ -1067,7 +1083,8 @@ cleanup_old_data() {
                         write_log warn "Variable _BLOBXFER_STORAGE_ACCOUNT or _BLOBXFER_STORAGE_ACCOUNT_KEY is not set. Skipping blobxfer functions"
                     else
                         write_log info "Syncing changes via blobxfer"
-                        silent run_as_user blobxfer upload --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --storage-account-key ${backup_job_blobxfer_storage_account_key} --local-path ${backup_job_filesystem_path} --delete --delete-only
+                        export BLOBXFER_STORAGE_ACCOUNT_KEY=${backup_job_blobxfer_storage_account_key}
+                        silent run_as_user blobxfer upload --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --local-path ${backup_job_filesystem_path} --delete --delete-only
                     fi
                 ;;
                 "file" | "filesystem" )
@@ -1291,30 +1308,32 @@ file_encryption() {
         if [ "${exit_code}" = "0" ] ; then
             print_debug "[file_encryption] Encrypting"
             output_off
+            encrypt_routines_start_time=$(date +'%s')
+            encrypt_exit_code=1
             if [ -n "${backup_job_encrypt_passphrase}" ] && [ -n "${backup_job_encrypt_public_key}" ]; then
                 print_error "Can't encrypt as both ENCRYPT_PASSPHRASE and ENCRYPT_PUBKEY exist!"
-                return
-            elif [ -n "${backup_job_encrypt_passphrase}" ] && [ -z "${backup_job_encrypt_public_key}" ]; then
+            elif [ -n "${backup_job_encrypt_passphrase}" ]; then
                 print_notice "Encrypting with GPG Passphrase"
-                encrypt_routines_start_time=$(date +'%s')
                 encrypt_tmp_dir=$(run_as_user mktemp -d)
                 echo "${backup_job_encrypt_passphrase}" | silent run_as_user ${play_fair} gpg --batch --home ${encrypt_tmp_dir} --yes --passphrase-fd 0 -c "${temporary_directory}"/"${backup_job_filename}"
+                encrypt_exit_code=$?
                 rm -rf "${encrypt_tmp_dir}"
-            elif [ -z "${backup_job_encrypt_passphrase}" ] && [ -n "${backup_job_encrypt_public_key}" ] && [ -n "${backup_job_encrypt_private_key}" ]; then
-                if [ -f "${backup_job_encrypt_private_key}" ]; then
-                    encrypt_routines_start_time=$(date +'%s')
-                    print_notice "Encrypting with GPG Private Key"
+            elif [ -n "${backup_job_encrypt_public_key}" ]; then
+                if [ -f "${backup_job_encrypt_public_key}" ]; then
+                    ## Encrypting only needs the public key. The private key stays out of this container
+                    print_notice "Encrypting with GPG Public Key"
                     encrypt_tmp_dir=$(run_as_user mktemp -d)
-                    cat "${backup_job_encrypt_private_key}" | run_as_user tee "${encrypt_tmp_dir}"/private_key.asc > /dev/null
-                    print_debug "[file_encryption] [key] Importing Private Key"
-                    silent run_as_user gpg --home ${encrypt_tmp_dir} --batch --import "${encrypt_tmp_dir}"/private_key.asc
-                    print_debug "[file_encryption] [key] Encrypting to Public Key"
                     cat "${backup_job_encrypt_public_key}" | run_as_user tee "${encrypt_tmp_dir}"/public_key.asc > /dev/null
                     silent run_as_user ${play_fair} gpg --batch --yes --home "${encrypt_tmp_dir}" --encrypt --recipient-file "${encrypt_tmp_dir}"/public_key.asc "${temporary_directory}"/"${backup_job_filename}"
+                    encrypt_exit_code=$?
                     rm -rf "${encrypt_tmp_dir}"
+                else
+                    print_error "ENCRYPT_PUBLIC_KEY file '${backup_job_encrypt_public_key}' does not exist!"
                 fi
+            else
+                print_error "ENCRYPT is enabled but neither ENCRYPT_PASSPHRASE nor ENCRYPT_PUBLIC_KEY is set!"
             fi
-            if [ -f "${temporary_directory}"/"${backup_job_filename}".gpg ]; then
+            if [ "${encrypt_exit_code}" = "0" ] && [ -s "${temporary_directory}"/"${backup_job_filename}".gpg ]; then
                 print_debug "[file_encryption] Deleting original file"
                 rm -rf "${temporary_directory:?}"/"${backup_job_filename:?}"
                 backup_job_filename="${backup_job_filename}.gpg"
@@ -1326,8 +1345,11 @@ file_encryption() {
 EOF
                 )
             else
-                print_error "Encryption failed! Could not detect encrypted file"
-                return 99
+                ## Fail closed: an unencrypted backup must never reach the destination
+                write_log error "Encryption of '${backup_job_filename}' failed! Discarding the unencrypted backup"
+                rm -rf "${temporary_directory:?}"/"${backup_job_filename:?}" "${temporary_directory:?}"/"${backup_job_filename:?}".gpg
+                exit_code=99
+                check_exit_code backup "${backup_job_filename}"
             fi
         else
             write_log error "Skipping encryption because backup did not complete successfully"
@@ -1628,7 +1650,8 @@ EOF
                     write_log warn "Variable _BLOBXFER_STORAGE_ACCOUNT or _BLOBXFER_STORAGE_ACCOUNT_KEY is not set. Skipping blobxfer functions"
                 else
                     write_log info "Synchronize local storage from S3 Bucket with blobxfer"
-                    ${play_fair} blobxfer download --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --storage-account-key ${backup_job_blobxfer_storage_account_key} --local-path ${backup_job_filesystem_path} --delete
+                    export BLOBXFER_STORAGE_ACCOUNT_KEY=${backup_job_blobxfer_storage_account_key}
+                    ${play_fair} blobxfer download --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --local-path ${backup_job_filesystem_path} --delete
 
                     write_log info "Moving backup to external storage with blobxfer"
                     mkdir -p "${backup_job_filesystem_path}"
@@ -1636,7 +1659,7 @@ EOF
 
                     run_as_user mv "${temporary_directory}"/"${backup_job_filename}" "${backup_job_filesystem_path}"/"${backup_job_filename}"
 
-                    silent run_as_user ${play_fair} blobxfer upload --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --storage-account-key ${backup_job_blobxfer_storage_account_key} --local-path ${backup_job_filesystem_path}
+                    silent run_as_user ${play_fair} blobxfer upload --mode file --remote-path ${backup_job_blobxfer_remote_path} --storage-account ${backup_job_blobxfer_storage_account} --local-path ${backup_job_filesystem_path}
                     move_exit_code=$?
 
                     if [ "${backup_job_checksum}" != "none" ] ; then run_as_user rm -rf "${temporary_directory}"/"${backup_job_filename}"."${checksum_extension}" ; fi
@@ -1650,6 +1673,23 @@ EOF
 
     run_as_user rm -rf "${temporary_directory}"/"${backup_job_filename}"
     if var_true "${DEBUG_MOVE_DBBACKUP}" ; then debug off; fi
+}
+
+pipeline_exit_code() {
+    ## Call right after a dump pipeline: pipeline_exit_code "${PIPESTATUS[@]}"
+    ## $? only holds the last stage (tee), which hides a failed dump or compressor
+    local stage_exit_code
+    exit_code=0
+    for stage_exit_code in "$@" ; do
+        if [ "${stage_exit_code}" != "0" ] ; then
+            exit_code="${stage_exit_code}"
+            break
+        fi
+    done
+    if [ "${exit_code}" = "0" ] && [ ! -s "${temporary_directory}"/"${backup_job_filename}" ] ; then
+        write_log error "Backup file '${backup_job_filename}' is missing or empty"
+        exit_code=1
+    fi
 }
 
 prepare_dbbackup() {
