@@ -301,6 +301,34 @@ docker run --rm -it --entrypoint bash -v backups:/backup:ro nethost/backup:3.0
 Restore a backup into a scratch database from time to time. A backup that has
 never been restored is not yet known to work.
 
+## Upgrading from the earlier image
+
+The earlier `nethost/backup:3.0` image was built on a different framework. Check
+these points before you replace it.
+
+- Use only the variables in this document. The earlier image accepted many
+  more, and this one ignores a variable it does not know. Types `influx`,
+  `mssql` and `couch`, the `blobxfer` location, cron expressions in
+  `BACKUP_BEGIN`, pre and post scripts and the built-in mail and chat
+  notifications are gone.
+- Make the backup directory writable by user `10000`, as described under
+  [Storage and permissions](#storage-and-permissions).
+- Checksum files are now `.sha256`. Set `DEFAULT_CHECKSUM=MD5` to keep `.md5`.
+- S3 certificates are now verified. For a service with a private CA, set
+  `DBnn_S3_CERT_CA_FILE`.
+
+Backups written by the earlier image have no `db<nn>_` at the start of their
+name, so the new cleanup never removes them. Remove them yourself once the new
+backups cover the period you need. List what would go first:
+
+```bash
+find /srv/backups -maxdepth 1 \( -type f -o -type l \) ! -name 'db[0-9]*_*' -mtime +7 -print
+```
+
+Then run the same command with `-delete` in place of `-print`. The earlier
+image also kept an `archive` directory and `latest-*` links there, which you can
+remove in the same way.
+
 ## License
 
 MIT. See [LICENSE](LICENSE) for more details.
