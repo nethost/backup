@@ -12,6 +12,8 @@ services:
     networks:
       - example-db-network
 
+  # Check the configuration without backing anything up:
+  #   docker compose run --rm example-db-backup check
   example-db-backup:
     image: nethost/backup:3.0
     restart: always
@@ -29,30 +31,30 @@ services:
       TZ: Asia/Shanghai
 
       DEFAULT_COMPRESSION: ZSTD
-      DEFAULT_BACKUP_INTERVAL: 1440 # every day
-      DEFAULT_BACKUP_BEGIN: "0300" # at 03:00
-      DEFAULT_CLEANUP_TIME: 10080 # keep one week
+      DEFAULT_SCHEDULE_START: "0300" # first run at 03:00
+      DEFAULT_SCHEDULE_INTERVAL_MINUTES: 1440 # then every day
+      DEFAULT_RETENTION_MINUTES: 10080 # keep one week
 
-      DB01_TYPE: mariadb
-      DB01_HOST: example-db
-      DB01_NAME: example
-      DB01_USER: root
-      DB01_PASS_FILE: /run/secrets/db_password
-      # DB01_ENCRYPT: "TRUE"
-      # DB01_ENCRYPT_PUBLIC_KEY: /keys/backup.asc
+      JOB01_TYPE: mariadb
+      JOB01_HOST: example-db
+      JOB01_USER: root
+      JOB01_PASSWORD_FILE: /run/secrets/db_password
+      JOB01_DATABASES: example
+      # JOB01_ENCRYPTION: PUBLIC_KEY
+      # JOB01_ENCRYPTION_PUBLIC_KEY_PATH: /keys/backup.asc
 
-      # DB02_TYPE: pgsql
-      # DB02_HOST: example-postgres
-      # DB02_NAME: ALL
-      # DB02_USER: postgres
-      # DB02_PASS_FILE: /run/secrets/postgres_password
-      # DB02_BACKUP_BEGIN: "+10" # first run ten minutes after start
-      # DB02_BACKUP_INTERVAL: 60 # then every hour
-      # DB02_BACKUP_LOCATION: S3
-      # DB02_S3_BUCKET: example-backups
-      # DB02_S3_REGION: us-east-1
-      # DB02_S3_KEY_ID_FILE: /run/secrets/s3_key_id
-      # DB02_S3_KEY_SECRET_FILE: /run/secrets/s3_key_secret
+      # JOB02_TYPE: pgsql
+      # JOB02_HOST: example-postgres
+      # JOB02_USER: postgres
+      # JOB02_PASSWORD_FILE: /run/secrets/postgres_password
+      # JOB02_DATABASES: ALL
+      # JOB02_SCHEDULE_START: "+10" # first run ten minutes after start
+      # JOB02_SCHEDULE_INTERVAL_MINUTES: 60 # then every hour
+      # JOB02_STORAGE: S3
+      # JOB02_S3_BUCKET: example-backups
+      # JOB02_S3_REGION: us-east-1
+      # JOB02_S3_ACCESS_KEY_ID_FILE: /run/secrets/s3_access_key_id
+      # JOB02_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_access_key
     secrets:
       - db_password
     networks:

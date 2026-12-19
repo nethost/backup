@@ -1,3 +1,4 @@
 examples/
 build.sh
 docker-compose.yml
+tests/

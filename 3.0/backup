@@ -3,9 +3,7 @@
 # Database backup runner. One process, no root, no shell evaluation of
 # configuration. See README.md for the variables.
 #
-#   backup            run the schedule forever
-#   backup now [NN]   run every job (or job NN) once and exit
-#   backup health     exit 1 when the last run of any job failed
+# Run "backup help" for the commands and settings.
 
 set -uo pipefail
 umask 077
@@ -13,21 +11,107 @@ umask 077
 TEMP_PATH=${TEMP_PATH:-/tmp/backup}
 STATE_PATH=${TEMP_PATH}/state
 
-log() { printf '%s [%s] %s\n' "$(date +'%Y-%m-%d %H:%M:%S%z')" "$1" "${*:2}" >&2; }
+## Errors of a running job are also kept in error_file, for "backup status"
+log() {
+    printf '%s [%s] %s\n' "$(date +'%Y-%m-%d %H:%M:%S%z')" "$1" "${*:2}" >&2
+    if [ "$1" = "error" ] && [ -n "${error_file:-}" ] ; then printf '%s\n' "${*:2}" >> "${error_file}" ; fi
+}
 
 is_true() { case "${1,,}" in true | yes | on | 1) return 0 ;; *) return 1 ;; esac; }
 is_boolean() { case "${1,,}" in true | yes | on | 1 | false | no | off | 0) return 0 ;; *) return 1 ;; esac; }
 
+## Every setting, as KEY|variable|default|description. A job reads KEY from
+## JOB<nn>_KEY, then DEFAULT_KEY. This one table drives loading, the check for
+## unknown variables and "backup help", so they cannot drift apart.
+SETTINGS=(
+    'TYPE|db_type||mysql, mariadb, pgsql, mongo, redis or sqlite3'
+    'HOST|db_host||Server host name'
+    'PORT|db_port||Server port. Defaults to the standard port of the type'
+    'USER|db_user||User name'
+    'PASSWORD|db_pass||Password'
+    'DATABASES|db_name||Database name, a comma separated list, or ALL'
+    'DATABASES_EXCLUDE|db_name_exclude||Comma separated databases to skip when DATABASES is ALL'
+    'DUMP_EXTRA_ARGS|extra_opts||Extra arguments for the dump command, separated by spaces'
+    'MYSQL_ONE_FILE_PER_DATABASE|split_db|TRUE|MySQL and MariaDB: TRUE writes one file per database, FALSE one file for all'
+    'MYSQL_SINGLE_TRANSACTION|mysql_single_transaction|TRUE|MySQL and MariaDB: dump inside one transaction'
+    'MYSQL_ROUTINES|mysql_stored_procedures|TRUE|MySQL and MariaDB: include stored procedures and functions'
+    'MYSQL_EVENTS|mysql_events|TRUE|MySQL and MariaDB: include events'
+    'MYSQL_MAX_ALLOWED_PACKET|mysql_max_allowed_packet|512M|MySQL and MariaDB: maximum packet size'
+    'MYSQL_TLS|mysql_enable_tls|FALSE|MySQL and MariaDB: connect with TLS 1.2 or newer'
+    'MYSQL_TLS_VERIFY|mysql_tls_verify|TRUE|MySQL and MariaDB: verify the server certificate when MYSQL_TLS is on'
+    'MYSQL_TLS_CA_PATH|mysql_tls_ca_file||MySQL and MariaDB: path of the CA certificate used to verify the server'
+    'PGSQL_CONNECT_DATABASE|pgsql_connect_database|postgres|PostgreSQL: database to connect to when listing databases for ALL'
+    'PGSQL_DUMP_GLOBALS|pgsql_globals|FALSE|PostgreSQL: also dump roles and tablespaces'
+    'MONGO_AUTH_DATABASE|mongo_auth_database||MongoDB: database that holds the user'
+    'MONGO_URI|mongo_custom_uri||MongoDB: a full connection URI, in place of HOST, PORT, USER and PASSWORD'
+    'SQLITE_PATH|sqlite_path||SQLite: path of the database file inside the container'
+    'SCHEDULE_START|backup_begin|+0|First run: +MINUTES after start, or HHMM local time'
+    'SCHEDULE_INTERVAL_MINUTES|backup_interval|1440|Minutes between runs'
+    'RETENTION_MINUTES|cleanup_time||Remove backups of the job older than this many minutes. Unset keeps all'
+    'COMPRESSION|compression|ZSTD|ZSTD, GZ, XZ, BZ or NONE'
+    'COMPRESSION_LEVEL|compression_level|3|Compression level'
+    'CHECKSUM|checksum|SHA256|SHA256, SHA1, MD5 or NONE'
+    'ENCRYPTION|encryption|NONE|NONE, PASSPHRASE or PUBLIC_KEY'
+    'ENCRYPTION_PASSPHRASE|encrypt_passphrase||Passphrase, for ENCRYPTION=PASSPHRASE'
+    'ENCRYPTION_PUBLIC_KEY_PATH|encrypt_public_key||Path of a GPG public key file, for ENCRYPTION=PUBLIC_KEY'
+    'STORAGE|backup_location|FILESYSTEM|FILESYSTEM or S3'
+    'STORAGE_PATH|filesystem_path|/backup|Directory for STORAGE=FILESYSTEM'
+    'S3_BUCKET|s3_bucket||S3: bucket name'
+    'S3_PREFIX|s3_path||S3: key prefix inside the bucket'
+    'S3_REGION|s3_region||S3: region'
+    'S3_ENDPOINT_URL|s3_endpoint_url||S3: URL of an S3 compatible service, such as https://minio.example.com. Unset uses AWS'
+    'S3_ACCESS_KEY_ID|s3_key_id||S3: access key ID'
+    'S3_SECRET_ACCESS_KEY|s3_key_secret||S3: secret access key'
+    'S3_CA_PATH|s3_cert_ca_file||S3: path of a CA bundle used to verify the service'
+    'S3_TLS_VERIFY|s3_tls_verify|TRUE|S3: verify the certificate of the service'
+    'S3_UPLOAD_EXTRA_ARGS|s3_extra_opts||S3: extra arguments for "aws s3 cp", separated by spaces'
+)
+
+## Names used before the settings were renamed, as OLD|NEW. A variable under
+## an old name is an error that names the new one.
+RENAMED=(
+    'NAME|DATABASES'
+    'NAME_EXCLUDE|DATABASES_EXCLUDE'
+    'PASS|PASSWORD'
+    'AUTH|MONGO_AUTH_DATABASE or PGSQL_CONNECT_DATABASE'
+    'EXTRA_OPTS|DUMP_EXTRA_ARGS'
+    'SPLIT_DB|MYSQL_ONE_FILE_PER_DATABASE'
+    'MONGO_CUSTOM_URI|MONGO_URI'
+    'MYSQL_ENABLE_TLS|MYSQL_TLS'
+    'MYSQL_TLS_CA_FILE|MYSQL_TLS_CA_PATH'
+    'MYSQL_STORED_PROCEDURES|MYSQL_ROUTINES'
+    'BACKUP_PGSQL_GLOBALS|PGSQL_DUMP_GLOBALS'
+    'BACKUP_BEGIN|SCHEDULE_START'
+    'BACKUP_INTERVAL|SCHEDULE_INTERVAL_MINUTES'
+    'CLEANUP_TIME|RETENTION_MINUTES'
+    'BACKUP_LOCATION|STORAGE'
+    'FILESYSTEM_PATH|STORAGE_PATH'
+    'S3_PATH|S3_PREFIX'
+    'S3_HOST|S3_ENDPOINT_URL, a full URL'
+    'S3_PROTOCOL|S3_ENDPOINT_URL, a full URL'
+    'S3_KEY_ID|S3_ACCESS_KEY_ID'
+    'S3_KEY_SECRET|S3_SECRET_ACCESS_KEY'
+    'S3_CERT_CA_FILE|S3_CA_PATH'
+    'S3_CERT_SKIP_VERIFY|S3_TLS_VERIFY, with the opposite meaning'
+    'S3_EXTRA_OPTS|S3_UPLOAD_EXTRA_ARGS'
+    'ENCRYPT|ENCRYPTION, set to PASSPHRASE or PUBLIC_KEY'
+    'ENCRYPT_PASSPHRASE|ENCRYPTION_PASSPHRASE'
+    'ENCRYPT_PUBLIC_KEY|ENCRYPTION_PUBLIC_KEY_PATH'
+)
+
+setting_keys() { printf '%s\n' "${SETTINGS[@]%%|*}"; }
+
 ## The names of every variable that holds a secret, in its plain form
 secret_names() {
-    compgen -v | grep -E '^(DB[0-9]+|DEFAULT)_(PASS|S3_KEY_ID|S3_KEY_SECRET|ENCRYPT_PASSPHRASE|MONGO_CUSTOM_URI)$'
+    compgen -v | grep -E '^(JOB[0-9]+|DEFAULT)_(PASSWORD|S3_ACCESS_KEY_ID|S3_SECRET_ACCESS_KEY|ENCRYPTION_PASSPHRASE|MONGO_URI)$'
 }
 
-## Looks a setting up as DB<job>_<KEY>, then DEFAULT_<KEY>. Either may be given
-## as <NAME>_FILE holding a path, so secrets can stay out of the environment.
+## Looks a setting up as JOB<job>_<KEY>, then DEFAULT_<KEY>, then the fallback.
+## Either may be given as <NAME>_FILE holding a path, so secrets can stay out of
+## the environment.
 setting() {
     local job=$1 key=$2 fallback=${3:-} name file
-    for name in "DB${job}_${key}" "DEFAULT_${key}" ; do
+    for name in "JOB${job}_${key}" "DEFAULT_${key}" ; do
         if [ -n "${!name:-}" ] ; then printf '%s' "${!name}" ; return 0 ; fi
         file="${name}_FILE"
         if [ -n "${!file:-}" ] ; then
@@ -38,6 +122,8 @@ setting() {
             printf '%s' "$(< "${!file}")"
             return 0
         fi
+        ## A job variable that is set but empty clears the DEFAULT_ value
+        if [[ "${name}" == JOB* && -n "${!name+set}" ]] ; then break ; fi
     done
     printf '%s' "${fallback}"
 }
@@ -50,7 +136,12 @@ load() {
 }
 
 load_job() {
-    load db_type TYPE || return 1
+    local entry key variable fallback default_port
+    for entry in "${SETTINGS[@]}" ; do
+        IFS='|' read -r key variable fallback _ <<< "${entry}"
+        load "${variable}" "${key}" "${fallback}" || return 1
+    done
+
     db_type=${db_type,,}
     case "${db_type}" in
         mysql | mariadb ) default_port=3306 ;;
@@ -58,50 +149,12 @@ load_job() {
         mongo | mongodb ) db_type=mongo ; default_port=27017 ;;
         redis ) default_port=6379 ;;
         sqlite | sqlite3 ) db_type=sqlite3 ; default_port= ;;
-        * ) log error "DB${job}_TYPE='${db_type}' is not supported. Use mysql, mariadb, pgsql, mongo, redis or sqlite3" ; return 1 ;;
+        * ) log error "JOB${job}_TYPE='${db_type}' is not supported. Use mysql, mariadb, pgsql, mongo, redis or sqlite3" ; return 1 ;;
     esac
-
-    load db_host HOST &&
-    load db_port PORT "${default_port}" &&
-    load db_name NAME &&
-    load db_name_exclude NAME_EXCLUDE &&
-    load db_user USER &&
-    load db_pass PASS &&
-    load db_auth AUTH &&
-    load extra_opts EXTRA_OPTS &&
-    load split_db SPLIT_DB TRUE &&
-    load mongo_custom_uri MONGO_CUSTOM_URI &&
-    load mysql_enable_tls MYSQL_ENABLE_TLS FALSE &&
-    load mysql_tls_verify MYSQL_TLS_VERIFY TRUE &&
-    load mysql_tls_ca_file MYSQL_TLS_CA_FILE &&
-    load mysql_single_transaction MYSQL_SINGLE_TRANSACTION TRUE &&
-    load mysql_stored_procedures MYSQL_STORED_PROCEDURES TRUE &&
-    load mysql_events MYSQL_EVENTS TRUE &&
-    load mysql_max_allowed_packet MYSQL_MAX_ALLOWED_PACKET 512M &&
-    load pgsql_globals BACKUP_PGSQL_GLOBALS FALSE &&
-    load backup_begin BACKUP_BEGIN +0 &&
-    load backup_interval BACKUP_INTERVAL 1440 &&
-    load backup_location BACKUP_LOCATION FILESYSTEM &&
-    load cleanup_time CLEANUP_TIME &&
-    load compression COMPRESSION ZSTD &&
-    load compression_level COMPRESSION_LEVEL 3 &&
-    load checksum CHECKSUM SHA256 &&
-    load encrypt ENCRYPT FALSE &&
-    load encrypt_passphrase ENCRYPT_PASSPHRASE &&
-    load encrypt_public_key ENCRYPT_PUBLIC_KEY &&
-    load filesystem_path FILESYSTEM_PATH /backup &&
-    load s3_bucket S3_BUCKET &&
-    load s3_path S3_PATH &&
-    load s3_host S3_HOST &&
-    load s3_protocol S3_PROTOCOL https &&
-    load s3_region S3_REGION &&
-    load s3_key_id S3_KEY_ID &&
-    load s3_key_secret S3_KEY_SECRET &&
-    load s3_cert_ca_file S3_CERT_CA_FILE &&
-    load s3_cert_skip_verify S3_CERT_SKIP_VERIFY FALSE &&
-    load s3_extra_opts S3_EXTRA_OPTS || return 1
+    db_port=${db_port:-${default_port}}
 
     backup_location=${backup_location,,}
+    encryption=${encryption,,}
     compression=${compression,,}
     checksum=${checksum,,}
     s3_path=${s3_path#/} ; s3_path=${s3_path%/}
@@ -112,68 +165,88 @@ load_job() {
 ## Every configuration error is reported at start, before the first backup is due
 validate_job() {
     local problems=0 name newline=$'\n'
-    problem() { log error "DB${job}: $*" ; problems=$((problems + 1)); }
+    problem() { log error "JOB${job}: $*" ; problems=$((problems + 1)); }
 
     ## A switch that is neither on nor off must not silently count as off:
     ## ENCRYPT=enable would otherwise store plain backups
-    for name in split_db mysql_enable_tls mysql_tls_verify mysql_single_transaction mysql_stored_procedures \
-                mysql_events pgsql_globals encrypt s3_cert_skip_verify ; do
-        is_boolean "${!name}" || problem "${name^^} '${!name}' must be TRUE or FALSE"
+    local pair
+    for pair in split_db:MYSQL_ONE_FILE_PER_DATABASE mysql_enable_tls:MYSQL_TLS mysql_tls_verify:MYSQL_TLS_VERIFY \
+                mysql_single_transaction:MYSQL_SINGLE_TRANSACTION mysql_stored_procedures:MYSQL_ROUTINES \
+                mysql_events:MYSQL_EVENTS pgsql_globals:PGSQL_DUMP_GLOBALS s3_tls_verify:S3_TLS_VERIFY ; do
+        name=${pair%%:*}
+        is_boolean "${!name}" || problem "${pair#*:} '${!name}' must be TRUE or FALSE"
     done
-    for name in db_host db_port db_name db_user db_pass db_auth mongo_custom_uri ; do
-        [[ "${!name}" != *"${newline}"* ]] || problem "${name^^} must not contain a line break"
+    for pair in db_host:HOST db_port:PORT db_name:DATABASES db_user:USER db_pass:PASSWORD \
+                mongo_auth_database:MONGO_AUTH_DATABASE mongo_custom_uri:MONGO_URI sqlite_path:SQLITE_PATH \
+                encrypt_passphrase:ENCRYPTION_PASSPHRASE ; do
+        name=${pair%%:*}
+        [[ "${!name}" != *"${newline}"* ]] || problem "${pair#*:} must not contain a line break"
     done
     [[ -z "${db_port}" || "${db_port}" =~ ^[0-9]+$ ]] || problem "PORT '${db_port}' must be a number"
 
     case "${db_type}" in
         sqlite3 )
-            [ -n "${db_host}" ] || problem "DB${job}_HOST must be the path of the SQLite file"
+            [ -n "${sqlite_path}" ] || problem "JOB${job}_SQLITE_PATH is not set. It is the path of the SQLite file"
+            [ -z "${db_host}" ] || problem "HOST does not apply to sqlite3. Use JOB${job}_SQLITE_PATH for the file"
         ;;
         mongo )
-            [ -n "${db_host}${mongo_custom_uri}" ] || problem "set DB${job}_HOST or DB${job}_MONGO_CUSTOM_URI"
-            [[ "${db_name}" != *,* ]] || problem "DB${job}_NAME takes one database for MongoDB. Leave it unset for all of them"
+            [ -n "${db_host}${mongo_custom_uri}" ] || problem "set JOB${job}_HOST or JOB${job}_MONGO_URI"
+            [[ "${db_name}" != *,* ]] || problem "JOB${job}_DATABASES takes one database for MongoDB. Leave it unset for all of them"
+            if [ -n "${mongo_custom_uri}" ] && [ -n "${db_name}" ] ; then
+                problem "JOB${job}_DATABASES does not apply with JOB${job}_MONGO_URI. Name the database in the URI"
+            fi
         ;;
         redis )
-            [ -n "${db_host}" ] || problem "DB${job}_HOST is not set"
+            [ -n "${db_host}" ] || problem "JOB${job}_HOST is not set"
         ;;
         * )
-            [ -n "${db_host}" ] || problem "DB${job}_HOST is not set"
-            [ -n "${db_name}" ] || problem "DB${job}_NAME is not set. Use a name, a comma separated list or ALL"
-            [ -n "${db_user}" ] || problem "DB${job}_USER is not set"
+            [ -n "${db_host}" ] || problem "JOB${job}_HOST is not set"
+            [ -n "${db_name}" ] || problem "JOB${job}_DATABASES is not set. Use a name, a comma separated list or ALL"
+            [ -n "${db_user}" ] || problem "JOB${job}_USER is not set"
         ;;
     esac
 
-    [[ "${backup_interval}" =~ ^[1-9][0-9]*$ ]] || problem "BACKUP_INTERVAL '${backup_interval}' must be a number of minutes"
-    [[ "${backup_begin}" =~ ^\+[0-9]{1,6}$ || "${backup_begin}" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]] || problem "BACKUP_BEGIN '${backup_begin}' must be +MINUTES or HHMM"
-    [[ -z "${cleanup_time}" || "${cleanup_time}" =~ ^[1-9][0-9]*$ ]] || problem "CLEANUP_TIME '${cleanup_time}' must be a number of minutes"
+    [[ "${backup_interval}" =~ ^[1-9][0-9]*$ ]] || problem "SCHEDULE_INTERVAL_MINUTES '${backup_interval}' must be a number of minutes"
+    [[ "${backup_begin}" =~ ^\+[0-9]{1,6}$ || "${backup_begin}" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]] || problem "SCHEDULE_START '${backup_begin}' must be +MINUTES or HHMM"
+    [[ -z "${cleanup_time}" || "${cleanup_time}" =~ ^[1-9][0-9]*$ ]] || problem "RETENTION_MINUTES '${cleanup_time}' must be a number of minutes"
     [[ "${compression_level}" =~ ^[0-9]+$ ]] || problem "COMPRESSION_LEVEL '${compression_level}' must be a number"
 
     case "${compression}" in zstd | gz | xz | bz | none ) ;; * ) problem "COMPRESSION '${compression}' must be ZSTD, GZ, XZ, BZ or NONE" ;; esac
     case "${checksum}" in sha256 | sha1 | md5 | none ) ;; * ) problem "CHECKSUM '${checksum}' must be SHA256, SHA1, MD5 or NONE" ;; esac
 
     case "${backup_location}" in
-        filesystem | file )
-            backup_location=filesystem
+        filesystem )
+            if ! { [ -d "${filesystem_path}" ] || mkdir -p "${filesystem_path}" 2> /dev/null ; } || [ ! -w "${filesystem_path}" ] ; then
+                problem "STORAGE_PATH '${filesystem_path}' is not writable by user $(id -u). Mount a volume there that this user owns"
+            fi
         ;;
-        s3 | minio )
-            backup_location=s3
+        s3 )
             [ -n "${s3_bucket}" ] || problem "S3_BUCKET is not set"
-            if [ -n "${s3_key_id}" ] && [ -z "${s3_key_secret}" ] ; then problem "S3_KEY_ID is set without S3_KEY_SECRET" ; fi
+            if [ -n "${s3_key_id}" ] && [ -z "${s3_key_secret}" ] ; then problem "S3_ACCESS_KEY_ID is set without S3_SECRET_ACCESS_KEY" ; fi
+            [[ -z "${s3_endpoint_url}" || "${s3_endpoint_url}" =~ ^https?://[^/]+ ]] || problem "S3_ENDPOINT_URL '${s3_endpoint_url}' must start with https:// or http://"
         ;;
-        * ) problem "BACKUP_LOCATION '${backup_location}' must be FILESYSTEM or S3" ;;
+        * ) problem "STORAGE '${backup_location}' must be FILESYSTEM or S3" ;;
     esac
 
-    if is_true "${encrypt}" ; then
-        if [ -n "${encrypt_passphrase}" ] && [ -n "${encrypt_public_key}" ] ; then
-            problem "set ENCRYPT_PASSPHRASE or ENCRYPT_PUBLIC_KEY, not both"
-        elif [ -z "${encrypt_passphrase}" ] && [ -z "${encrypt_public_key}" ] ; then
-            problem "ENCRYPT is on but neither ENCRYPT_PASSPHRASE nor ENCRYPT_PUBLIC_KEY is set"
-        elif [ -n "${encrypt_public_key}" ] && [ ! -r "${encrypt_public_key}" ] ; then
-            problem "ENCRYPT_PUBLIC_KEY file '${encrypt_public_key}' is not readable"
-        fi
-    elif [ -n "${encrypt_passphrase}${encrypt_public_key}" ] ; then
-        problem "an encryption key is set but ENCRYPT is not TRUE. Turn ENCRYPT on or remove the key"
-    fi
+    ## The method is named outright, so a key can never be set without being used
+    case "${encryption}" in
+        none )
+            [ -z "${encrypt_passphrase}${encrypt_public_key}" ] || problem "an encryption key is set but ENCRYPTION is NONE. Set ENCRYPTION to PASSPHRASE or PUBLIC_KEY, or remove the key"
+        ;;
+        passphrase )
+            [ -n "${encrypt_passphrase}" ] || problem "ENCRYPTION is PASSPHRASE but ENCRYPTION_PASSPHRASE is not set"
+            [ -z "${encrypt_public_key}" ] || problem "ENCRYPTION is PASSPHRASE but ENCRYPTION_PUBLIC_KEY_PATH is also set"
+        ;;
+        public_key )
+            [ -z "${encrypt_passphrase}" ] || problem "ENCRYPTION is PUBLIC_KEY but ENCRYPTION_PASSPHRASE is also set"
+            if [ -z "${encrypt_public_key}" ] ; then
+                problem "ENCRYPTION is PUBLIC_KEY but ENCRYPTION_PUBLIC_KEY_PATH is not set"
+            elif [ ! -r "${encrypt_public_key}" ] ; then
+                problem "ENCRYPTION_PUBLIC_KEY_PATH '${encrypt_public_key}' is not readable"
+            fi
+        ;;
+        * ) problem "ENCRYPTION '${encryption}' must be NONE, PASSPHRASE or PUBLIC_KEY" ;;
+    esac
 
     [ "${problems}" = 0 ]
 }
@@ -241,7 +314,7 @@ mysql_databases() {
 ## A database name is data, also when the server supplied it: it must never be
 ## read as a client option or a connection string
 safe_database_name() {
-    case "$1" in -* | *=* | *://* ) log error "DB${job}: refusing database name '$1'" ; return 1 ;; esac
+    case "$1" in -* | *=* | *://* ) log error "JOB${job}: refusing database name '$1'" ; return 1 ;; esac
 }
 
 ## dump_mysql DATABASE...: one database is dumped bare, several with --databases
@@ -267,7 +340,7 @@ pgsql_databases() {
         tr ',' '\n' <<< "${db_name}"
         return 0
     fi
-    names=$(psql -h "${db_host}" -p "${db_port}" -U "${db_user}" -d "${db_auth:-postgres}" -w -At -c 'SELECT datname FROM pg_database WHERE NOT datistemplate') || return 1
+    names=$(psql -h "${db_host}" -p "${db_port}" -U "${db_user}" -d "${pgsql_connect_database}" -w -At -c 'SELECT datname FROM pg_database WHERE NOT datistemplate') || return 1
     while IFS= read -r name ; do
         [ -n "${name}" ] || continue
         excluded=",${db_name_exclude},"
@@ -291,7 +364,7 @@ dump_mongo() {
     if [ -z "${mongo_custom_uri}" ] ; then
         options+=(--host "${db_host}" --port "${db_port}")
         if [ -n "${db_user}" ] ; then options+=(--username "${db_user}") ; fi
-        if [ -n "${db_auth}" ] ; then options+=(--authenticationDatabase "${db_auth}") ; fi
+        if [ -n "${mongo_auth_database}" ] ; then options+=(--authenticationDatabase "${mongo_auth_database}") ; fi
         if [ -n "${db_name}" ] && [ "${db_name,,}" != "all" ] ; then options+=(--db "${db_name}") ; fi
     fi
     mongodump "${options[@]}" "${extra_args[@]}" 2> "${work}/mongodump.log"
@@ -315,11 +388,11 @@ dump_redis() {
 }
 
 dump_sqlite3() {
-    if [ ! -f "${db_host}" ] || [ ! -r "${db_host}" ] ; then
-        log error "DB${job}: SQLite file '${db_host}' does not exist or is not readable"
+    if [ ! -f "${sqlite_path}" ] || [ ! -r "${sqlite_path}" ] ; then
+        log error "JOB${job}: SQLite file '${sqlite_path}' does not exist or is not readable"
         return 1
     fi
-    sqlite3 -readonly "${db_host}" ".backup '${work}/dump.sqlite3'" || return 1
+    sqlite3 -readonly "${sqlite_path}" ".backup '${work}/dump.sqlite3'" || return 1
     cat "${work}/dump.sqlite3"
     rm -f "${work}/dump.sqlite3"
 }
@@ -364,7 +437,7 @@ encrypt_file() {
     local file=$1 status
     export GNUPGHOME="${work}/gnupg"
     mkdir -p "${GNUPGHOME}"
-    if [ -n "${encrypt_passphrase}" ] ; then
+    if [ "${encryption}" = "passphrase" ] ; then
         printf '%s' "${encrypt_passphrase}" | gpg --batch --quiet --yes --no-symkey-cache --pinentry-mode loopback \
             --passphrase-fd 0 --cipher-algo AES256 --output "${file}.gpg" --symmetric "${file}"
         status=$?
@@ -375,16 +448,16 @@ encrypt_file() {
     rm -f "${file}"
     if [ "${status}" != 0 ] || [ ! -s "${file}.gpg" ] ; then
         rm -f "${file}.gpg"
-        log error "DB${job}: encryption failed. The unencrypted backup was discarded"
+        log error "JOB${job}: encryption failed. The unencrypted backup was discarded"
         return 1
     fi
 }
 
 aws_s3() {
     local options=()
-    if [ -n "${s3_host}" ] ; then options+=(--endpoint-url "${s3_protocol}://${s3_host}") ; fi
+    if [ -n "${s3_endpoint_url}" ] ; then options+=(--endpoint-url "${s3_endpoint_url}") ; fi
     if [ -n "${s3_cert_ca_file}" ] ; then options+=(--ca-bundle "${s3_cert_ca_file}") ; fi
-    if is_true "${s3_cert_skip_verify}" ; then options+=(--no-verify-ssl) ; fi
+    if ! is_true "${s3_tls_verify}" ; then options+=(--no-verify-ssl) ; fi
     (
         if [ -n "${s3_key_id}" ] ; then
             export AWS_ACCESS_KEY_ID="${s3_key_id}" AWS_SECRET_ACCESS_KEY="${s3_key_secret}"
@@ -414,7 +487,7 @@ store_file() {
     esac
 }
 
-## Removes this job's backups older than CLEANUP_TIME minutes. Only files that
+## Removes this job's backups older than RETENTION_MINUTES. Only files that
 ## are named <prefix>_<timestamp>.* are touched, so a job never removes the
 ## backups of another job whose name merely starts the same way.
 cleanup_old() {
@@ -435,7 +508,7 @@ cleanup_old() {
                 name=${BASH_REMATCH[2]}
                 case "${name}" in ${prefix}_${timestamp}.* ) ;; * ) continue ;; esac
                 if [ "${stamp}" -le "${cutoff}" ] ; then
-                    log info "DB${job}: removing expired backup ${name}"
+                    log info "JOB${job}: removing expired backup ${name}"
                     aws_s3 rm --only-show-errors "$(s3_url "${name}")"
                 fi
             done
@@ -452,28 +525,28 @@ backup_one() {
     safe_host=${db_host:-custom} ; safe_host=${safe_host//[^A-Za-z0-9._-]/_}
     if [ "${db_type}" = "sqlite3" ] ; then safe_host=local ; fi
     ## The job number keeps two jobs from ever sharing a name, whatever their settings
-    prefix="db${job}_${db_type}_${safe_label}_${safe_host}"
+    prefix="job${job}_${db_type}_${safe_label}_${safe_host}"
     for file in "${stored_prefixes[@]}" ; do
         if [ "${file}" = "${prefix}" ] ; then
-            log error "DB${job}: '${label}' maps to the same file name as another database of this job"
+            log error "JOB${job}: '${label}' maps to the same file name as another database of this job"
             return 1
         fi
     done
     file="${work}/${prefix}_$(date +'%Y%m%d-%H%M%S')${dump_suffix}$(compression_suffix)"
 
-    log info "DB${job}: dumping ${db_type} '${label}'"
+    log info "JOB${job}: dumping ${db_type} '${label}'"
     "$@" | compress > "${file}"
     stages=("${PIPESTATUS[@]}")
     if [ "${stages[0]}" != 0 ] ; then
-        log error "DB${job}: dump of '${label}' failed with exit code ${stages[0]}"
+        log error "JOB${job}: dump of '${label}' failed with exit code ${stages[0]}"
         rm -f "${file}" ; return 1
     fi
     if [ "${stages[1]}" != 0 ] || [ ! -s "${file}" ] || ! verify_compressed "${file}" ; then
-        log error "DB${job}: compressing the dump of '${label}' failed or produced an unreadable file"
+        log error "JOB${job}: compressing the dump of '${label}' failed or produced an unreadable file"
         rm -f "${file}" ; return 1
     fi
 
-    if is_true "${encrypt}" ; then
+    if [ "${encryption}" != "none" ] ; then
         encrypt_file "${file}" || return 1
         file="${file}.gpg"
     fi
@@ -484,15 +557,16 @@ backup_one() {
 
     size=$(stat -c %s "${file}")
     if ! store_file "${file}" ; then
-        log error "DB${job}: storing $(basename "${file}") failed"
+        log error "JOB${job}: storing $(basename "${file}") failed"
         rm -f "${file}" "${file}.${checksum}" ; return 1
     fi
     if [ "${checksum}" != "none" ] && ! store_file "${file}.${checksum}" ; then
-        log error "DB${job}: storing the checksum of $(basename "${file}") failed"
+        log error "JOB${job}: storing the checksum of $(basename "${file}") failed"
         rm -f "${file}" "${file}.${checksum}" ; return 1
     fi
     rm -f "${file}" "${file}.${checksum}"
-    log info "DB${job}: stored $(basename "${file}") (${size} bytes)"
+    log info "JOB${job}: stored $(basename "${file}") (${size} bytes)"
+    printf '%s %s\n' "$(basename "${file}")" "${size}" >> "${STATE_PATH}/${job}.files"
     stored_prefixes+=("${prefix}")
 }
 
@@ -501,6 +575,7 @@ backup_one() {
 ## must be a direct child of the main process, which waits for it on shutdown.
 run_job() {
     job=$1
+    error_file="${STATE_PATH}/${job}.error"
     load_job && validate_job || exit 1
     ## The settings are loaded: the clients must not inherit any job's secrets
     mapfile -t secrets < <(secret_names)
@@ -517,7 +592,7 @@ run_job() {
             dump_suffix=.sql
             write_mysql_config
             if ! names=$(mysql_databases) || [ -z "${names}" ] ; then
-                log error "DB${job}: could not list the databases to back up" ; exit 1
+                log error "JOB${job}: could not list the databases to back up" ; exit 1
             fi
             mapfile -t databases <<< "${names}"
             if is_true "${split_db}" ; then
@@ -530,7 +605,7 @@ run_job() {
             dump_suffix=.sql
             write_pgsql_config
             if ! names=$(pgsql_databases) || [ -z "${names}" ] ; then
-                log error "DB${job}: could not list the databases to back up" ; exit 1
+                log error "JOB${job}: could not list the databases to back up" ; exit 1
             fi
             mapfile -t databases <<< "${names}"
             for name in "${databases[@]}" ; do backup_one "${name}" dump_pgsql "${name}" || failed=1 ; done
@@ -547,7 +622,7 @@ run_job() {
         ;;
         sqlite3 )
             dump_suffix=.sqlite3
-            name=$(basename "${db_host}") ; name=${name%.*}
+            name=$(basename "${sqlite_path}") ; name=${name%.*}
             backup_one "${name}" dump_sqlite3 || failed=1
         ;;
     esac
@@ -557,7 +632,7 @@ run_job() {
     if [ "${failed}" = 0 ] ; then
         for prefix in "${stored_prefixes[@]}" ; do
             if ! cleanup_old "${prefix}" ; then
-                log error "DB${job}: removing expired backups of ${prefix} failed"
+                log error "JOB${job}: removing expired backups of ${prefix} failed"
                 failed=1
             fi
         done
@@ -567,48 +642,72 @@ run_job() {
 
 ## ------------------------------------------------------------------ reporting
 
-## Runs NOTIFICATION_SCRIPT when a job fails. It is executed directly, never
+## The host of a job, or the file path for SQLite. Never the Mongo URI, which
+## can hold a password.
+job_source() { setting "$1" HOST "$(setting "$1" SQLITE_PATH)" ; }
+
+## Runs ON_FAILURE_SCRIPT when a job fails. It is executed directly, never
 ## through a shell, with: job number, type, host, database name.
 notify_failure() {
     local job=$1
-    [ -n "${NOTIFICATION_SCRIPT:-}" ] || return 0
-    if [ ! -x "${NOTIFICATION_SCRIPT}" ] ; then
-        log error "NOTIFICATION_SCRIPT '${NOTIFICATION_SCRIPT}' is not executable"
+    [ -n "${ON_FAILURE_SCRIPT:-}" ] || return 0
+    if [ ! -x "${ON_FAILURE_SCRIPT}" ] ; then
+        log error "ON_FAILURE_SCRIPT '${ON_FAILURE_SCRIPT}' is not executable"
         return 0
     fi
     local name without=()
     while IFS= read -r name ; do without+=(-u "${name}") ; done < <(secret_names)
-    env "${without[@]}" "${NOTIFICATION_SCRIPT}" "${job}" \
-        "$(setting "${job}" TYPE)" "$(setting "${job}" HOST)" "$(setting "${job}" NAME)" ||
-        log error "NOTIFICATION_SCRIPT exited with an error"
+    env "${without[@]}" "${ON_FAILURE_SCRIPT}" "${job}" \
+        "$(setting "${job}" TYPE)" "$(job_source "${job}")" "$(setting "${job}" DATABASES)" ||
+        log error "ON_FAILURE_SCRIPT exited with an error"
 }
 
+## Runs one job and writes its outcome to <job>.state, which "backup health" and
+## "backup status" read: status, start and end time, the first error, and one
+## "file=<name> <bytes>" line for each stored backup.
 run_and_record() {
-    local job=$1 status
-    log info "DB${job}: backup started"
+    local job=$1 status started finished lock
+    mkdir -p "${STATE_PATH}"
+    ## One run of a job at a time, also against "backup now" from another shell
+    exec {lock}> "${STATE_PATH}/${job}.lock"
+    if ! flock -n "${lock}" ; then
+        log error "JOB${job}: already running. This run was skipped"
+        exec {lock}>&-
+        return 1
+    fi
+    rm -f "${STATE_PATH}/${job}.files" "${STATE_PATH}/${job}.error"
+    started=$(date +%s)
+    log info "JOB${job}: backup started"
     ## In the background, so a stop signal is handled at once and not after the dump
     run_job "${job}" &
     job_pid=$!
     wait "${job_pid}"
     status=$?
-    mkdir -p "${STATE_PATH}"
-    printf '%s\n' "${status}" > "${STATE_PATH}/${job}"
+    finished=$(date +%s)
+    {
+        printf 'status=%s\nstarted=%s\nfinished=%s\n' "${status}" "${started}" "${finished}"
+        if [ -s "${STATE_PATH}/${job}.error" ] ; then printf 'error=%s\n' "$(head -n 1 "${STATE_PATH}/${job}.error")" ; fi
+        if [ -s "${STATE_PATH}/${job}.files" ] ; then sed 's/^/file=/' "${STATE_PATH}/${job}.files" ; fi
+    } > "${STATE_PATH}/${job}.state.new"
+    mv "${STATE_PATH}/${job}.state.new" "${STATE_PATH}/${job}.state"
+    rm -f "${STATE_PATH}/${job}.files" "${STATE_PATH}/${job}.error"
+    exec {lock}>&-
     if [ "${status}" = 0 ] ; then
-        log info "DB${job}: backup finished"
+        log info "JOB${job}: backup finished"
     else
-        log error "DB${job}: backup FAILED"
+        log error "JOB${job}: backup FAILED"
         notify_failure "${job}"
     fi
     return "${status}"
 }
 
 list_jobs() {
-    compgen -v | sed -n -E 's/^DB([0-9]+)_TYPE(_FILE)?$/\1/p' | sort -u
+    compgen -v | sed -n -E 's/^JOB([0-9]+)_TYPE(_FILE)?$/\1/p' | sort -u
 }
 
 first_run() (
     job=$1
-    load backup_begin BACKUP_BEGIN +0
+    load backup_begin SCHEDULE_START +0
     now=$(date +%s)
     if [[ "${backup_begin}" == +* ]] ; then
         echo $(( now + 10#${backup_begin#+} * 60 ))
@@ -623,20 +722,86 @@ first_run() (
 ## -------------------------------------------------------------------- commands
 
 command_health() {
-    local file
-    for file in "${STATE_PATH}"/* ; do
+    local file job
+    for file in "${STATE_PATH}"/*.state ; do
         [ -e "${file}" ] || continue
-        if [ "$(< "${file}")" != 0 ] ; then echo "job $(basename "${file}") failed its last run" ; exit 1 ; fi
+        job=$(basename "${file}" .state)
+        if ! grep -qx 'status=0' "${file}" ; then echo "job ${job} failed its last run" ; exit 1 ; fi
     done
     exit 0
+}
+
+## A variable that looks like a setting but is not one is an error: a mistyped
+## name would otherwise be ignored, and the setting it was meant to change
+## would silently keep its default.
+unknown_variables() {
+    local name key prefix known job found=0 hint entry known_key closest old_type old_type_file
+    mapfile -t known < <(setting_keys)
+    if [ -n "${NOTIFICATION_SCRIPT:-}" ] ; then
+        log error "NOTIFICATION_SCRIPT was renamed to ON_FAILURE_SCRIPT"
+        found=1
+    fi
+    while IFS= read -r name ; do
+        [[ "${name}" =~ ^(DEFAULT|JOB[0-9]+|DB[0-9]+)_(.+)$ ]] || continue
+        prefix=${BASH_REMATCH[1]} ; key=${BASH_REMATCH[2]}
+
+        ## The _FILE form of an old name maps to the _FILE form of the new one.
+        ## Pointing it at the plain name would turn a path into the secret itself.
+        hint=
+        for entry in "${RENAMED[@]}" ; do
+            if [ "${key}" = "${entry%%|*}" ] ; then hint=${entry#*|} ; break ; fi
+            if [ "${key}" = "${entry%%|*}_FILE" ] ; then
+                hint=${entry#*|}
+                if [[ "${hint}" == *" "* ]] ; then hint="${hint} (in its _FILE form)" ; else hint="${hint}_FILE" ; fi
+                break
+            fi
+        done
+        if [[ "${prefix}" == DB* ]] ; then
+            ## Other software sets DB<nn>_ variables too, such as Kubernetes for a
+            ## service named db01. Only a name that was renamed, or any name next
+            ## to an old DB<nn>_TYPE, is taken for an old setting.
+            old_type="${prefix}_TYPE" ; old_type_file="${prefix}_TYPE_FILE"
+            if [ -z "${hint}" ] && [ -z "${!old_type:-}${!old_type_file:-}" ] ; then continue ; fi
+            log error "${name}: the DB<nn>_ prefix was renamed to JOB<nn>_. Use JOB${prefix#DB}_${hint:-${key}}"
+            found=1
+            continue
+        fi
+        if [ -n "${hint}" ] ; then
+            log error "${name} was renamed to ${prefix}_${hint}"
+            found=1
+            continue
+        fi
+
+        if [[ "${prefix}" == JOB* ]] ; then
+            job=${prefix#JOB}
+            if [[ " ${jobs[*]} " != *" ${job} "* ]] ; then
+                log error "${name} is set but job ${job} has no JOB${job}_TYPE"
+                found=1
+                continue
+            fi
+        fi
+        if [[ " ${known[*]} " == *" ${key} "* || " ${known[*]} " == *" ${key%_FILE} "* ]] ; then continue ; fi
+        closest=
+        for known_key in "${known[@]}" ; do
+            if [[ "${key}" == "${known_key}"* || "${known_key}" == "${key}"* ]] && [ "${#known_key}" -gt "${#closest}" ] ; then closest=${known_key} ; fi
+        done
+        log error "${name} is not a setting.${closest:+ Did you mean ${prefix}_${closest}?} Run 'backup help' for the list"
+        found=1
+    done < <(compgen -v | grep -E '^(DEFAULT|JOB[0-9]+|DB[0-9]+)_')
+    return "${found}"
 }
 
 check_configuration() {
     local job ok=0
     mapfile -t jobs < <(list_jobs)
+    unknown_variables || ok=1
     if [ "${#jobs[@]}" = 0 ] ; then
-        log error "No job is configured. Set DB01_TYPE and the other DB01_ variables"
+        log error "No job is configured. Set JOB01_TYPE and the other JOB01_ variables. Run 'backup help' for the list"
         exit 64
+    fi
+    if ! mkdir -p "${STATE_PATH}" 2> /dev/null || [ ! -w "${STATE_PATH}" ] ; then
+        log error "TEMP_PATH '${TEMP_PATH}' is not writable by user $(id -u). Mount /tmp as a tmpfs or a volume"
+        ok=1
     fi
     for job in "${jobs[@]}" ; do
         ( load_job && validate_job ) || ok=1
@@ -647,11 +812,144 @@ check_configuration() {
     fi
 }
 
+## One line for each job, without any secret
+describe_job() (
+    job=$1
+    load_job && validate_job || exit 1
+    target="${filesystem_path}"
+    if [ "${backup_location}" = "s3" ] ; then target="s3://${s3_bucket}/${s3_path}" ; fi
+    source="${db_host}${db_port:+:${db_port}}"
+    if [ -n "${mongo_custom_uri}" ] ; then source="URI" ; fi
+    if [ "${db_type}" = "sqlite3" ] ; then source="${sqlite_path}" ; fi
+    keep=forever
+    if [ -n "${cleanup_time}" ] ; then keep="${cleanup_time} min" ; fi
+    printf 'JOB%s  %s %s  databases: %s  to: %s  compression: %s  checksum: %s  encryption: %s  start: %s  every: %s min  keep: %s\n' \
+        "${job}" "${db_type}" "${source}" "${db_name:-all}" "${target}" "${compression}" "${checksum}" "${encryption}" \
+        "${backup_begin}" "${backup_interval}" "${keep}"
+)
+
+command_check() {
+    local job
+    check_configuration
+    for job in "${jobs[@]}" ; do describe_job "${job}" ; done
+    echo "Configuration is valid"
+    exit 0
+}
+
+json_string() {
+    local value=${1//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '"%s"' "$(printf '%s' "${value}" | tr '\000-\037' ' ')"
+}
+
+json_optional() { if [ -n "$1" ] ; then json_string "$1" ; else printf 'null' ; fi; }
+
+json_time() {
+    if [ -n "$1" ] ; then printf '"%s"' "$(date -d "@$1" +'%Y-%m-%dT%H:%M:%S%:z')" ; else printf 'null' ; fi
+}
+
+## Reads <job>.state into the state_* variables
+read_state() {
+    local job=$1 line
+    state_result=never ; state_started= ; state_finished= ; state_error= ; state_next= ; state_files=()
+    if [ -r "${STATE_PATH}/${job}.state" ] ; then
+        while IFS= read -r line ; do
+            case "${line}" in
+                status=0 )   state_result=ok ;;
+                status=* )   state_result=failed ;;
+                started=* )  state_started=${line#*=} ;;
+                finished=* ) state_finished=${line#*=} ;;
+                error=* )    state_error=${line#*=} ;;
+                file=* )     if [[ "${line}" =~ ^file=[^\ ]+\ [0-9]+$ ]] ; then state_files+=("${line#*=}") ; fi ;;
+            esac
+        done < "${STATE_PATH}/${job}.state"
+    fi
+    if [ -r "${STATE_PATH}/${job}.next" ] ; then state_next=$(< "${STATE_PATH}/${job}.next") ; fi
+}
+
+## "backup status" for people, "backup status --json" for programs
+command_status() {
+    local json=false job file separator="" file_separator
+    case "${1:-}" in
+        --json ) json=true ;;
+        "" ) ;;
+        * ) usage >&2 ; exit 64 ;;
+    esac
+    mapfile -t jobs < <(list_jobs)
+    if "${json}" ; then printf '{"jobs":[' ; fi
+    for job in "${jobs[@]}" ; do
+        read_state "${job}"
+        if "${json}" ; then
+            printf '%s{"job":%s,"type":%s,"host":%s,"database":%s,"result":%s,"started":%s,"finished":%s,"next_run":%s,"error":' \
+                "${separator}" "$(json_string "${job}")" "$(json_string "$(setting "${job}" TYPE)")" \
+                "$(json_optional "$(job_source "${job}")")" "$(json_optional "$(setting "${job}" DATABASES)")" \
+                "$(json_string "${state_result}")" "$(json_time "${state_started}")" "$(json_time "${state_finished}")" \
+                "$(json_time "${state_next}")"
+            json_optional "${state_error}"
+            printf ',"files":['
+            file_separator=""
+            for file in "${state_files[@]}" ; do
+                printf '%s{"name":%s,"bytes":%s}' "${file_separator}" "$(json_string "${file% *}")" "${file##* }"
+                file_separator=","
+            done
+            printf ']}'
+            separator=","
+        else
+            printf 'JOB%s  %s %s  %s' "${job}" "$(setting "${job}" TYPE)" "$(job_source "${job}")" "${state_result}"
+            if [ -n "${state_finished}" ] ; then printf '  last run: %s (%ss)' "$(date -d "@${state_finished}" +'%Y-%m-%d %H:%M:%S%z')" "$(( state_finished - state_started ))" ; fi
+            if [ -n "${state_next}" ] ; then printf '  next run: %s' "$(date -d "@${state_next}" +'%Y-%m-%d %H:%M:%S%z')" ; fi
+            printf '\n'
+            if [ -n "${state_error}" ] ; then printf '    error: %s\n' "${state_error}" ; fi
+            for file in "${state_files[@]}" ; do printf '    %s (%s bytes)\n' "${file% *}" "${file##* }" ; done
+        fi
+    done
+    if "${json}" ; then printf ']}\n' ; fi
+    exit 0
+}
+
+usage() {
+    cat << 'EOF'
+usage: backup [COMMAND]
+
+Commands:
+  schedule        Run every job on its schedule until stopped. The default
+  now [JOB...]    Run every job, or the given jobs, once and exit
+  check           Check the configuration, print one line for each job, back up nothing
+  status [--json] Show the last and the next run of each job
+  health          Exit 1 when the last run of any job failed
+  help            Show this text
+
+Exit status: 0 success, 1 a backup failed, 64 invalid configuration or usage,
+70 internal error.
+
+Settings are environment variables. A job is a number: JOB01_TYPE, JOB01_HOST, ...
+JOB<nn>_<KEY> sets a key for one job and DEFAULT_<KEY> for every job. Each also
+has a <NAME>_FILE form that holds the path of a file with the value.
+
+Keys:
+EOF
+    local entry key fallback description
+    for entry in "${SETTINGS[@]}" ; do
+        IFS='|' read -r key _ fallback description <<< "${entry}"
+        printf '  %-26s %s%s\n' "${key}" "${description}" "${fallback:+ [${fallback}]}"
+    done
+    cat << 'EOF'
+
+Other variables:
+  TZ                         Time zone, such as Asia/Shanghai
+  TEMP_PATH                  Working directory [/tmp/backup]
+  ON_FAILURE_SCRIPT          Executable run when a job fails, with: job, type, host, databases
+EOF
+}
+
 command_now() {
     local job status=0
     check_configuration
     for job in "$@" ; do
         if [[ ! "${job}" =~ ^[0-9]+$ ]] ; then log error "'${job}' is not a job number" ; exit 64 ; fi
+    done
+    for job in "$@" ; do
+        if [[ " ${jobs[*]} " != *" ${job} "* ]] ; then log error "There is no job ${job}. Configured: ${jobs[*]}" ; exit 64 ; fi
     done
     if [ "$#" -gt 0 ] ; then jobs=("$@") ; fi
     for job in "${jobs[@]}" ; do run_and_record "${job}" || status=1 ; done
@@ -669,16 +967,22 @@ stop_schedule() {
 }
 
 command_schedule() {
-    local job next now wait_for
+    local job next now wait_for file
     declare -A due
     check_configuration
     trap stop_schedule TERM INT
     ## Left behind only when an earlier run was killed outright
     rm -rf "${TEMP_PATH}"/job*
+    ## A job that was removed from the configuration must not keep failing the health check
+    for file in "${STATE_PATH}"/*.state ; do
+        job=$(basename "${file}" .state)
+        if [ -e "${file}" ] && [[ " ${jobs[*]} " != *" ${job} "* ]] ; then rm -f "${STATE_PATH}/${job}".* ; fi
+    done
     for job in "${jobs[@]}" ; do
         due[${job}]=$(first_run "${job}")
-        if [[ ! "${due[${job}]}" =~ ^[0-9]+$ ]] ; then log error "DB${job}: could not work out the first run time" ; exit 70 ; fi
-        log info "DB${job}: first backup at $(date -d "@${due[${job}]}" +'%Y-%m-%d %H:%M:%S%z')"
+        if [[ ! "${due[${job}]}" =~ ^[0-9]+$ ]] ; then log error "JOB${job}: could not work out the first run time" ; exit 70 ; fi
+        printf '%s\n' "${due[${job}]}" > "${STATE_PATH}/${job}.next"
+        log info "JOB${job}: first backup at $(date -d "@${due[${job}]}" +'%Y-%m-%d %H:%M:%S%z')"
     done
     while true ; do
         next=${jobs[0]}
@@ -694,16 +998,20 @@ command_schedule() {
             continue
         fi
         run_and_record "${next}"
-        interval=$(setting "${next}" BACKUP_INTERVAL 1440)
+        interval=$(setting "${next}" SCHEDULE_INTERVAL_MINUTES 1440)
         now=$(date +%s)
         while [ "${due[${next}]}" -le "${now}" ] ; do due[${next}]=$(( due[${next}] + interval * 60 )) ; done
-        log info "DB${next}: next backup at $(date -d "@${due[${next}]}" +'%Y-%m-%d %H:%M:%S%z')"
+        printf '%s\n' "${due[${next}]}" > "${STATE_PATH}/${next}.next"
+        log info "JOB${next}: next backup at $(date -d "@${due[${next}]}" +'%Y-%m-%d %H:%M:%S%z')"
     done
 }
 
 case "${1:-schedule}" in
     schedule ) command_schedule ;;
     now )      shift ; command_now "$@" ;;
+    check )    command_check ;;
+    status )   shift ; command_status "$@" ;;
     health )   command_health ;;
-    * )        echo "usage: backup [schedule | now [JOB...] | health]" >&2 ; exit 64 ;;
+    help | -h | --help ) usage ;;
+    * )        usage >&2 ; exit 64 ;;
 esac
